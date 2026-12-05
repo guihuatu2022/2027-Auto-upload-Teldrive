@@ -144,6 +144,7 @@ class AppConfig:
     git_auto_push: bool = True
     git_remote: str = "origin"
     git_branch: str = "main"
+    git_push_token: str = ""
     tz_name: str = "Asia/Shanghai"
 
     @property
@@ -181,6 +182,7 @@ class AppConfig:
             self.openlist_token,
             self.openlist_password,
             self.smtp_pass,
+            self.git_push_token,
         ]
         return [item for item in candidates if item and len(item) >= 4]
 
@@ -287,5 +289,6 @@ def load_config(project_root: Optional[Path] = None, env_file: Optional[Path] = 
         git_auto_push=_env_bool("GIT_AUTO_PUSH", True),
         git_remote=_env_str("GIT_REMOTE", "origin"),
         git_branch=_env_str("GIT_BRANCH", "main"),
+        git_push_token=_env_str("GIT_PUSH_TOKEN", "") or _env_str("GH_PUSH_TOKEN", ""),
         tz_name=_env_str("TZ_NAME", "Asia/Shanghai"),
     )

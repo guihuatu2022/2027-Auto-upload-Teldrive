@@ -687,8 +687,10 @@ class DramaSyncE2ETests(unittest.TestCase):
                 self.assertIn("第001集.mp4", new_b_files)
                 self.assertIn("第002集.mp4", new_b_files)
 
-                # OneDrive 存量已清空
+                # OneDrive 存量已清空，且增量收工统计与实际写入完全一致
                 self.assertEqual(result.legacy_videos_after, 0)
+                self.assertEqual(result.teldrive_dramas_after, 5)
+                self.assertEqual(result.teldrive_videos_after, 11)
                 # 本地临时目录不留残余文件
                 self.assertEqual(list(cfg.cache_dir.iterdir()), [])
 

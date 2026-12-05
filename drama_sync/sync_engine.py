@@ -16,6 +16,7 @@ from .inventory import (
     InventorySnapshot,
     ManifestDrama,
     build_dual_inventory,
+    save_manifest_file,
 )
 from .lock import write_run_status
 from .openlist_client import OpenListClient, OpenListError, RateLimitCircuitBreakerError
@@ -250,6 +251,53 @@ class SyncEngine:
                 ) from exc
             raise
 
+    def _ensure_snapshot_teldrive(
+        self,
+        snapshot: Optional[InventorySnapshot],
+        drama_title: str,
+        target_folder: str,
+        is_ended: Optional[bool],
+    ) -> Optional[DiskDramaSide]:
+        if snapshot is None:
+            return None
+        mkey = drama_match_key(drama_title)
+        drama_entry = snapshot.dramas.get(mkey)
+        if drama_entry is None:
+            drama_entry = ManifestDrama(canonical_title=drama_title, match_key=mkey)
+            snapshot.dramas[mkey] = drama_entry
+        if drama_entry.teldrive is None:
+            drama_entry.teldrive = DiskDramaSide(
+                folder_name=Path(target_folder).name,
+                folder_path=target_folder,
+                is_ended=is_ended,
+                canonical_title=drama_title,
+                match_key=mkey,
+            )
+        return drama_entry.teldrive
+
+    @staticmethod
+    def _remove_from_legacy_snapshot(
+        snapshot: Optional[InventorySnapshot],
+        drama_title: str,
+        ep_num: Optional[int],
+        file_name: str,
+        file_size: int,
+        is_aux: bool = False,
+    ) -> None:
+        if snapshot is None:
+            return
+        drama_entry = snapshot.dramas.get(drama_match_key(drama_title))
+        if not drama_entry or not drama_entry.legacy:
+            return
+        leg = drama_entry.legacy
+        if is_aux:
+            leg.aux_files = [a for a in leg.aux_files if a.name != file_name]
+        elif ep_num is not None and ep_num in leg.episodes:
+            leg.episodes.pop(ep_num, None)
+        else:
+            leg.extra_videos = [v for v in leg.extra_videos if v.name != file_name]
+        leg.total_bytes = max(0, leg.total_bytes - max(0, file_size))
+
     def _migrate_one_legacy_file(
         self,
         ep_file: EpisodeFile,
@@ -261,6 +309,7 @@ class SyncEngine:
         is_colocated: bool,
         existing_teldrive_eps: Dict[int, EpisodeFile],
         result: RunExecutionResult,
+        snapshot: Optional[InventorySnapshot] = None,
     ) -> None:
         """搬运单个 OneDrive 文件到 Teldrive，并在校验成功后删除 OneDrive 源文件。"""
         # 若目标盘已有同集且大小一致，直接去重清理 OneDrive 副本
@@ -269,6 +318,9 @@ class SyncEngine:
             if existing.size > 0 and (ep_file.size <= 0 or existing.size == ep_file.size):
                 if self.openlist.verify_remote_file(existing.remote_path, expected_size=existing.size):
                     self.openlist.remove(legacy_folder_path, [ep_file.name])
+                    self._remove_from_legacy_snapshot(
+                        snapshot, drama_title, ep_file.ep_num, ep_file.name, ep_file.size, is_aux=False
+                    )
                     msg = f"{drama_title} - {ep_file.name}（目标盘已存在，清理重复源文件）"
                     result.dedup_cleaned.append(msg)
                     self.logger.info("目标盘已存在 %s，已清理 OneDrive 冗余文件: %s", existing.remote_path, ep_file.name)
@@ -290,6 +342,16 @@ class SyncEngine:
         finally:
             if local_temp.exists():
                 local_temp.unlink(missing_ok=True)
+
+        tel_side = self._ensure_snapshot_teldrive(snapshot, drama_title, target_folder, None)
+        if tel_side is not None:
+            new_ep = EpisodeFile(name=target_filename, remote_path=remote_target_path, size=downloaded, ep_num=ep_file.ep_num)
+            if ep_file.ep_num is not None:
+                tel_side.episodes[ep_file.ep_num] = new_ep
+            else:
+                tel_side.extra_videos.append(new_ep)
+            tel_side.total_bytes += downloaded
+        self._remove_from_legacy_snapshot(snapshot, drama_title, ep_file.ep_num, ep_file.name, ep_file.size, is_aux=False)
 
         self.quota.record_write(
             tier=tier,
@@ -333,12 +395,14 @@ class SyncEngine:
         is_colocated: bool,
         existing_teldrive_aux_names: Set[str],
         result: RunExecutionResult,
+        snapshot: Optional[InventorySnapshot] = None,
     ) -> None:
         if not self.config.migrate_aux_files:
             return
         for aux in list(legacy_side.aux_files):
             if aux.name in existing_teldrive_aux_names:
                 self.openlist.remove(legacy_side.folder_path, [aux.name])
+                self._remove_from_legacy_snapshot(snapshot, drama_title, None, aux.name, aux.size, is_aux=True)
                 continue
             ok, reason = self.quota.can_write(expected_bytes=aux.size, is_video=False)
             if not ok:
@@ -355,6 +419,8 @@ class SyncEngine:
             finally:
                 if local_temp.exists():
                     local_temp.unlink(missing_ok=True)
+
+            self._remove_from_legacy_snapshot(snapshot, drama_title, None, aux.name, aux.size, is_aux=True)
 
             self.quota.record_write(
                 tier=tier,
@@ -386,6 +452,7 @@ class SyncEngine:
         target_folder: str,
         tier: str,
         result: RunExecutionResult,
+        snapshot: Optional[InventorySnapshot] = None,
     ) -> None:
         assert self.source_api is not None
         ok, reason = self.quota.can_write(expected_bytes=ep.size_bytes, is_video=True)
@@ -430,6 +497,16 @@ class SyncEngine:
         finally:
             if local_temp.exists():
                 local_temp.unlink(missing_ok=True)
+
+        tel_side = self._ensure_snapshot_teldrive(snapshot, drama.canonical_title, target_folder, drama.is_ended)
+        if tel_side is not None:
+            tel_side.episodes[ep.episode_num] = EpisodeFile(
+                name=ep_filename,
+                remote_path=remote_target_path,
+                size=downloaded,
+                ep_num=ep.episode_num,
+            )
+            tel_side.total_bytes += downloaded
 
         self.quota.record_write(
             tier=tier,
@@ -660,6 +737,7 @@ class SyncEngine:
             )
 
         created_folders: Dict[str, str] = {}
+        snapshot: Optional[InventorySnapshot] = None
 
         try:
             # 0. 双盘联合盘点
@@ -759,6 +837,7 @@ class SyncEngine:
                             is_colocated=True,
                             existing_teldrive_eps=existing_teldrive_eps,
                             result=result,
+                            snapshot=snapshot,
                         )
                     for extra_vid in local_drama.legacy.extra_videos:
                         self._migrate_one_legacy_file(
@@ -771,6 +850,7 @@ class SyncEngine:
                             is_colocated=True,
                             existing_teldrive_eps=existing_teldrive_eps,
                             result=result,
+                            snapshot=snapshot,
                         )
                     self._migrate_aux_files(
                         local_drama.legacy,
@@ -780,6 +860,7 @@ class SyncEngine:
                         True,
                         existing_aux,
                         result,
+                        snapshot=snapshot,
                     )
                     self._try_remove_empty_legacy_folder(local_drama.legacy)
                     local_drama.legacy = None
@@ -792,6 +873,7 @@ class SyncEngine:
                         target_folder=target_folder,
                         tier="update",
                         result=result,
+                        snapshot=snapshot,
                     )
 
                 # 追更或状态变完结后同步补齐 poster.jpg（如有缺失）并刷新卡片式 README.md
@@ -869,6 +951,7 @@ class SyncEngine:
                         is_colocated=False,
                         existing_teldrive_eps=existing_teldrive_eps,
                         result=result,
+                        snapshot=snapshot,
                     )
 
                 for extra_vid in legacy_side.extra_videos:
@@ -882,6 +965,7 @@ class SyncEngine:
                         is_colocated=False,
                         existing_teldrive_eps=existing_teldrive_eps,
                         result=result,
+                        snapshot=snapshot,
                     )
 
                 self._migrate_aux_files(
@@ -892,8 +976,11 @@ class SyncEngine:
                     False,
                     existing_aux,
                     result,
+                    snapshot=snapshot,
                 )
                 self._try_remove_empty_legacy_folder(legacy_side)
+                if legacy_side.video_count == 0 and not legacy_side.aux_files:
+                    local_drama.legacy = None
 
                 total_eps_legacy = max(
                     matched_src.total_episodes if matched_src else 0,
@@ -962,6 +1049,7 @@ class SyncEngine:
                             target_folder=target_folder,
                             tier="new",
                             result=result,
+                            snapshot=snapshot,
                         )
             else:
                 self.logger.info("无可用源站新剧目录，跳过第三优先级。")
@@ -994,18 +1082,25 @@ class SyncEngine:
             if not dry_run:
                 write_run_status(
                     self.config.status_file_path,
-                    {"state": "running", "started_at": started_at, "phase": "收工二次盘点与准备发送战报"},
+                    {"state": "running", "started_at": started_at, "phase": "更新库存总账与准备发送战报"},
                 )
-                # 任务结束重新盘点一次以获取准确库存快照（如 OpenList 仍可用）
-                try:
-                    after_snap = build_dual_inventory(self.openlist, self.config, self.logger, save_manifest=True)
-                    result.teldrive_dramas_after = after_snap.teldrive_drama_count
-                    result.teldrive_videos_after = after_snap.teldrive_episode_count
-                    result.legacy_dramas_after = after_snap.legacy_drama_count
-                    result.legacy_videos_after = after_snap.legacy_episode_count
-                    result.legacy_bytes_after = after_snap.legacy_total_bytes
-                except Exception as exc:
-                    result.warnings.append(f"收工后二次盘点失败（沿用盘点前快照）: {exc}")
+                if snapshot is not None:
+                    snapshot.scanned_at = result.ended_at
+                    save_manifest_file(self.config.manifest_path, snapshot)
+                    result.teldrive_dramas_after = snapshot.teldrive_drama_count
+                    result.teldrive_videos_after = snapshot.teldrive_episode_count
+                    result.legacy_dramas_after = snapshot.legacy_drama_count
+                    result.legacy_videos_after = snapshot.legacy_episode_count
+                    result.legacy_bytes_after = snapshot.legacy_total_bytes
+                    self.logger.info(
+                        "收工库存快照（增量更新）: 目标盘 %d 部 (%d 集)｜待迁移盘 %d 部 (%d 集, %s)",
+                        result.teldrive_dramas_after,
+                        result.teldrive_videos_after,
+                        result.legacy_dramas_after,
+                        result.legacy_videos_after,
+                        format_bytes(result.legacy_bytes_after),
+                    )
+                else:
                     result.teldrive_dramas_after = result.teldrive_dramas_before
                     result.teldrive_videos_after = result.teldrive_videos_before
                     result.legacy_dramas_after = result.legacy_dramas_before

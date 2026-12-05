@@ -153,12 +153,13 @@ bash scripts/run_detached.sh status
 
 ## 五、GitHub Actions 接入方法（支持全量 Secrets 自动同步 `.env`）
 
-工作流 [`.github/workflows/daily_sync.yml`](.github/workflows/daily_sync.yml) 支持**无需登录 VPS 手动建 `.env`**：每次运行前会自动在内存生成 `.env` 并通过加密 SSH 标准输入安全同步至 VPS 的 `VPS_PROJECT_DIR/.env`（权限 `600`，不在日志与命令行参数中暴露明文）；若 VPS 目标目录尚无代码或 `.venv` 虚拟环境，也会自动部署代码并安装依赖。
+工作流 [`.github/workflows/daily_sync.yml`](.github/workflows/daily_sync.yml) 支持**无需登录 VPS 手动建 `.env`**：每次运行前会自动在内存生成 `.env` 并通过加密 SSH 标准输入安全同步至 VPS 的 `VPS_PROJECT_DIR/.env`（权限 `600`，不在日志与命令行参数中暴露明文）；若 VPS 缺少 `git`、`ffmpeg`、仓库代码或 `.venv` 虚拟环境，工作流也会自动安装并初始化。
 
 1. 在仓库页面进入 **Settings → Secrets and variables → Actions → New repository secret**，添加以下 Secrets：
    - **VPS 连接参数**：`VPS_HOST`、`VPS_PORT`（默认 `22`）、`VPS_USER`、`VPS_SSH_KEY`、`VPS_PROJECT_DIR`
    - **OpenList 参数**：`OPENLIST_BASE_URL`、`OPENLIST_TARGET_DIR`（如 `/Teldrive[短剧]`）、`OPENLIST_LEGACY_DIR`（如 `/Person/duanju`）、`OPENLIST_TOKEN`（或改用 `OPENLIST_USERNAME` + `OPENLIST_PASSWORD`）
    - **短剧源站参数**：`SOURCE_API_BASE`、`SOURCE_APP_SECRET`
+   - **GitHub 每日归档回推参数（推荐）**：`GH_PUSH_TOKEN`（GitHub PAT，需具备该仓库读写权限，用于 VPS 自动将每日 `history/YYYY-MM-DD.md` 推回本仓库；注意 Secret 名称不能以 `GITHUB_` 开头，请命名为 `GH_PUSH_TOKEN`）
    - **配额与邮件参数（可选或建议配置）**：`DAILY_MAX_GB`（默认 `15`）、`DAILY_MAX_FILES`（默认 `80`）、`SMTP_HOST`、`SMTP_PORT`、`SMTP_USER`、`SMTP_PASS`、`SMTP_TO`
 2. 工作流触发方式：
    - **每日定时**：北京时间每日 `03:00` 自动触发；

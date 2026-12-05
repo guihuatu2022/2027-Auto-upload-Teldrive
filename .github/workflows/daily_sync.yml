@@ -103,6 +103,8 @@ jobs:
           SMTP_FROM: ${{ secrets.SMTP_FROM }}
           SMTP_TO: ${{ secrets.SMTP_TO }}
           GIT_AUTO_PUSH: ${{ secrets.GIT_AUTO_PUSH }}
+          GH_PUSH_TOKEN: ${{ secrets.GH_PUSH_TOKEN || secrets.GIT_PUSH_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           PORT="${VPS_PORT:-22}"
           SSH_OPTS="-i ~/.ssh/vps_id_key -p ${PORT} -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=3"
@@ -121,8 +123,57 @@ jobs:
             fi
           REMOTE_DIR_PREP
 
-          # 2. 同步仓库代码（若 VPS 为 Git 仓库则拉取更新，否则直接同步代码文件并保留本地状态与日志目录）
-          HAS_GIT=$(ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "test -d '${VPS_PROJECT_DIR}/.git' && echo yes || echo no")
+          # 2. 检测并安装 git / ffmpeg / venv；若 VPS 尚无 .git 则自动初始化并对齐 origin/main
+          ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "bash -s -- '${VPS_PROJECT_DIR}' '${GH_REPO}'" <<'REMOTE_TOOL_PREP'
+            set -euo pipefail
+            DIR="$1"
+            REPO="$2"
+            cd "${DIR}"
+            mkdir -p state logs run tmp_downloads history
+
+            if ! command -v git >/dev/null 2>&1; then
+              echo "首次运行：正在 VPS 上自动安装 git..."
+              sudo -n apt-get update -qq && sudo -n apt-get install -y -qq git
+            fi
+            if ! command -v ffmpeg >/dev/null 2>&1; then
+              echo "首次运行：正在 VPS 上自动安装 ffmpeg（用于 HLS 视频流转封装 MP4）..."
+              sudo -n apt-get update -qq && sudo -n apt-get install -y -qq ffmpeg
+            fi
+
+            if [ ! -d ".git" ]; then
+              echo "首次运行：正在 VPS 初始化 Git 仓库以便自动归档推送 history/..."
+              git init -b main
+              git config user.name "drama-sync-bot"
+              git config user.email "drama-sync-bot@users.noreply.github.com"
+              git remote add origin "https://github.com/${REPO}.git"
+            else
+              git remote set-url origin "https://github.com/${REPO}.git" 2>/dev/null || git remote add origin "https://github.com/${REPO}.git"
+            fi
+          REMOTE_TOOL_PREP
+
+          if [ -n "${GH_PUSH_TOKEN:-}" ]; then
+            printf '%s\n' "${GH_PUSH_TOKEN}" | ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "bash -s -- '${VPS_PROJECT_DIR}'" <<'REMOTE_GIT_SYNC'
+              set -euo pipefail
+              DIR="$1"
+              TOKEN="$(cat)"
+              cd "${DIR}"
+              ASKPASS_TMP="$(mktemp /tmp/gh_askpass_XXXXXX.sh)"
+              trap 'rm -f "${ASKPASS_TMP}"' EXIT
+              printf '%s\n' '#!/usr/bin/env sh' 'case "$1" in' '  *Username*|*username*) printf "%s\n" "x-access-token" ;;' '  *) printf "%s\n" "$GH_SYNC_TOKEN_ENV" ;;' 'esac' > "${ASKPASS_TMP}"
+              chmod 700 "${ASKPASS_TMP}"
+              export GIT_ASKPASS="${ASKPASS_TMP}"
+              export GIT_TERMINAL_PROMPT=0
+              export GH_SYNC_TOKEN_ENV="${TOKEN}"
+              git fetch origin main
+              if ! git rev-parse --verify HEAD >/dev/null 2>&1; then
+                git reset --hard origin/main
+              else
+                git pull --ff-only origin main || git pull --rebase --autostash origin main || true
+              fi
+            REMOTE_GIT_SYNC
+          fi
+
+          HAS_GIT=$(ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "test -d '${VPS_PROJECT_DIR}/.git' && git -C '${VPS_PROJECT_DIR}' rev-parse --verify HEAD >/dev/null 2>&1 && echo yes || echo no")
           if [ "$HAS_GIT" = "no" ]; then
             echo "正在同步最新程序代码到 ${VPS_PROJECT_DIR}..."
             tar --exclude='.git' --exclude='.env' --exclude='state' --exclude='logs' --exclude='run' --exclude='tmp_downloads' --exclude='history' -cf - . \
@@ -133,15 +184,7 @@ jobs:
             set -euo pipefail
             DIR="$1"
             cd "${DIR}"
-            if [ -d ".git" ] && [ -z "$(git status --porcelain 2>/dev/null || true)" ]; then
-              git pull --ff-only || true
-            fi
-            mkdir -p state logs run tmp_downloads history
             chmod +x scripts/run_detached.sh
-            if ! command -v ffmpeg >/dev/null 2>&1; then
-              echo "首次运行：正在 VPS 上安装 ffmpeg（用于 HLS 视频流转封装 MP4）..."
-              sudo -n apt-get update -qq && sudo -n apt-get install -y -qq ffmpeg
-            fi
             if [ ! -x ".venv/bin/python3" ]; then
               echo "首次运行：正在 VPS 上自动创建 .venv 并安装 Python 依赖..."
               if ! python3 -m venv .venv 2>/dev/null; then
@@ -203,6 +246,7 @@ jobs:
               ("GIT_AUTO_PUSH", get_val("GIT_AUTO_PUSH", "true")),
               ("GIT_REMOTE", "origin"),
               ("GIT_BRANCH", "main"),
+              ("GIT_PUSH_TOKEN", get_val("GH_PUSH_TOKEN")),
               ("TZ_NAME", "Asia/Shanghai"),
           ]
           for k, v in entries:

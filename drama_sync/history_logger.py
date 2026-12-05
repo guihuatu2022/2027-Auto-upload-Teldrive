@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import logging
+import os
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -168,13 +171,35 @@ def write_and_push_history(
     if not (repo_dir / ".git").exists():
         logger.warning("当前目录未初始化 Git 仓库，跳过每日日志自动推送。")
         return history_file
+    if not shutil.which("git"):
+        logger.warning("系统未安装 git 命令，跳过每日日志自动推送。")
+        return history_file
 
     secrets = config.secret_values()
+    askpass_path: Path | None = None
+    git_env = dict(os.environ)
+    git_env["GIT_TERMINAL_PROMPT"] = "0"
+
+    if config.git_push_token:
+        fd, raw_path = tempfile.mkstemp(prefix="git_askpass_", suffix=".sh")
+        askpass_path = Path(raw_path)
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fp.write(
+                "#!/usr/bin/env sh\n"
+                "case \"$1\" in\n"
+                "  *Username*|*username*) printf '%s\\n' 'x-access-token' ;;\n"
+                "  *) printf '%s\\n' \"$GIT_PUSH_TOKEN_SECRET\" ;;\n"
+                "esac\n"
+            )
+        os.chmod(askpass_path, 0o700)
+        git_env["GIT_ASKPASS"] = str(askpass_path)
+        git_env["GIT_PUSH_TOKEN_SECRET"] = config.git_push_token
 
     def _run_git(args: List[str], check: bool = True) -> subprocess.CompletedProcess[str]:
         proc = subprocess.run(
             ["git", *args],
             cwd=str(repo_dir),
+            env=git_env,
             capture_output=True,
             text=True,
             timeout=60,
@@ -185,11 +210,16 @@ def write_and_push_history(
         return proc
 
     try:
-        rel_path = str(history_file.relative_to(repo_dir))
-        _run_git(["add", rel_path], check=True)
+        if _run_git(["config", "user.name"], check=False).returncode != 0:
+            _run_git(["config", "user.name", "drama-sync-bot"], check=True)
+        if _run_git(["config", "user.email"], check=False).returncode != 0:
+            _run_git(["config", "user.email", "drama-sync-bot@users.noreply.github.com"], check=True)
+
+        rel_history_dir = str(config.history_dir.relative_to(repo_dir))
+        _run_git(["add", rel_history_dir], check=True)
         diff_proc = _run_git(["diff", "--cached", "--quiet"], check=False)
         if diff_proc.returncode == 0:
-            logger.info("归档日志 %s 无新增变更，无需提交。", rel_path)
+            logger.info("归档日志 %s 无新增变更，无需提交。", rel_history_dir)
             return history_file
 
         commit_msg = f"chore(history): 归档 {result.date_str} 短剧同步日志"
@@ -205,5 +235,8 @@ def write_and_push_history(
         logger.info("已成功推送每日归档日志到 %s/%s。", config.git_remote, config.git_branch)
     except Exception as exc:
         logger.warning("Git 自动提交推送日志失败（不影响本地归档文件）: %s", sanitize_text(str(exc), secrets))
+    finally:
+        if askpass_path and askpass_path.exists():
+            askpass_path.unlink(missing_ok=True)
 
     return history_file
