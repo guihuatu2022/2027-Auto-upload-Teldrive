@@ -63,10 +63,13 @@ def render_html_report(config: AppConfig, result: RunExecutionResult) -> str:
     for title, info in sorted(result.updated_dramas.items()):
         new_eps = info.get("new_episodes") or []
         mig_eps = info.get("migrated_episodes") or []
+        new_label = format_episode_ranges(new_eps)
+        if not new_eps and mig_eps:
+            new_label = "暂未下载（合拢先达上限）"
         update_rows.append(
             [
                 title,
-                format_episode_ranges(new_eps),
+                new_label,
                 format_episode_ranges(mig_eps),
                 format_bytes(int(info.get("bytes") or 0)),
             ]
@@ -76,6 +79,18 @@ def render_html_report(config: AppConfig, result: RunExecutionResult) -> str:
     for title, info in sorted(result.legacy_migrated.items()):
         eps = info.get("episodes") or []
         legacy_rows.append([title, format_episode_ranges(eps), f"{len(eps)} 集", format_bytes(int(info.get("bytes") or 0))])
+
+    colocated_migrated_eps = sum(len(v.get("migrated_episodes") or []) for v in result.updated_dramas.values())
+    tier1_new_eps = sum(len(v.get("new_episodes") or []) for v in result.updated_dramas.values())
+    tier2_migrated_eps = sum(len(v.get("episodes") or []) for v in result.legacy_migrated.values())
+    tier3_new_eps = sum(len(v.get("episodes") or []) for v in result.new_dramas.values())
+    total_from_onedrive = colocated_migrated_eps + tier2_migrated_eps
+    total_from_source = tier1_new_eps + tier3_new_eps
+    legacy_empty_text = (
+        f"本次从 OneDrive 共搬运 {colocated_migrated_eps} 集老存货（均属于上表连载剧「顺带合拢」；配额已满，尚未轮到纯老存货队列）"
+        if colocated_migrated_eps > 0
+        else "本次无存量搬运"
+    )
 
     alerts_list = result.warnings + result.dedup_cleaned
     alerts_html = ""
@@ -146,6 +161,9 @@ def render_html_report(config: AppConfig, result: RunExecutionResult) -> str:
         <div style="height:8px;background:#e2e8f0;border-radius:999px;overflow:hidden;">
           <div style="width:{files_pct:.1f}%;height:100%;background:{banner_color};"></div>
         </div>
+        <div style="margin-top:10px;padding-top:10px;border-top:1px dashed #cbd5e1;font-size:13px;color:#334155;">
+          本次视频来源统计：<strong>OneDrive 存货搬运 {total_from_onedrive} 集</strong>（顺带合拢 {colocated_migrated_eps} 集 + 纯存货 {tier2_migrated_eps} 集）｜<strong>源站新集下载 {total_from_source} 集</strong>（追更 {tier1_new_eps} 集 + 新剧 {tier3_new_eps} 集）
+        </div>
       </div>
 
       <h2 style="margin:22px 0 10px;font-size:15px;color:#0f172a;">第一优先级：连载剧追更与合拢</h2>
@@ -174,7 +192,7 @@ def render_html_report(config: AppConfig, result: RunExecutionResult) -> str:
           </tr>
         </thead>
         <tbody>
-          {_render_table_rows(legacy_rows, "本次无存量搬运", 4)}
+          {_render_table_rows(legacy_rows, legacy_empty_text, 4)}
         </tbody>
       </table>
 

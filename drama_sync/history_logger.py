@@ -47,6 +47,13 @@ def render_daily_history_markdown(
     updated_dramas: Dict[str, Dict[str, Any]] = day.get("updated_dramas") or {}
     legacy_migrated: Dict[str, Dict[str, Any]] = day.get("legacy_migrated") or {}
 
+    colocated_migrated_eps = sum(len(v.get("migrated_episodes") or []) for v in updated_dramas.values())
+    tier1_new_eps = sum(len(v.get("new_episodes") or []) for v in updated_dramas.values())
+    tier2_migrated_eps = sum(len(v.get("episodes") or []) for v in legacy_migrated.values())
+    tier3_new_eps = sum(len(v.get("episodes") or []) for v in new_dramas.values())
+    total_from_onedrive = colocated_migrated_eps + tier2_migrated_eps
+    total_from_source = tier1_new_eps + tier3_new_eps
+
     lines: List[str] = []
     lines.append(f"# 短剧同步归档日志 ({result.date_str})")
     lines.append("")
@@ -83,8 +90,11 @@ def render_daily_history_markdown(
         for title, info in sorted(updated_dramas.items()):
             new_eps = info.get("new_episodes") or []
             mig_eps = info.get("migrated_episodes") or []
+            new_label = format_episode_ranges(new_eps)
+            if not new_eps and mig_eps:
+                new_label = "暂未下载（合拢先达上限）"
             lines.append(
-                f"| {title} | {format_episode_ranges(new_eps)} | {format_episode_ranges(mig_eps)} | {format_bytes(int(info.get('bytes') or 0))} |"
+                f"| {title} | {new_label} | {format_episode_ranges(mig_eps)} | {format_bytes(int(info.get('bytes') or 0))} |"
             )
     else:
         lines.append("- 今日暂无连载剧追更或合拢操作。")
@@ -106,6 +116,10 @@ def render_daily_history_markdown(
             lines.append(
                 f"| {title} | {format_episode_ranges(eps)} | {len(eps)} | {format_bytes(int(info.get('bytes') or 0))} |"
             )
+    elif colocated_migrated_eps > 0:
+        lines.append(
+            f"- 今日共从 OneDrive 搬运 **{colocated_migrated_eps}** 集老存货（均属于第 3 节连载剧「顺带合拢」；因配额用满，尚未轮到纯老存货队列）。"
+        )
     else:
         lines.append("- 今日暂无老存货搬运。")
     lines.append("")
@@ -117,6 +131,9 @@ def render_daily_history_markdown(
     )
     lines.append(
         f"- **今日 TG 写入视频文件数**：`{day_files} / {config.daily_max_files} 集`（占上限 `{files_pct:.1f}%`）"
+    )
+    lines.append(
+        f"- **今日视频来源拆分**：OneDrive 存货搬运 **{total_from_onedrive}** 集（顺带合拢 {colocated_migrated_eps} + 纯存货 {tier2_migrated_eps}）｜源站新集下载 **{total_from_source}** 集（追更 {tier1_new_eps} + 新剧 {tier3_new_eps}）"
     )
     lines.append(
         f"- **目标归档盘当前库存**：`{result.teldrive_dramas_after}` 部剧 / `{result.teldrive_videos_after}` 集视频"

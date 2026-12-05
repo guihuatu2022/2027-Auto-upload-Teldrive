@@ -22,7 +22,7 @@ from drama_sync.mailer import build_mail_subject, render_html_report
 from drama_sync.openlist_client import OpenListClient, RateLimitCircuitBreakerError
 from drama_sync.quota import QuotaLedger
 from drama_sync.source_api import SourceApiClient
-from drama_sync.sync_engine import SyncEngine
+from drama_sync.sync_engine import RunExecutionResult, SyncEngine
 from drama_sync.utils import (
     drama_match_key,
     format_episode_filename,
@@ -752,6 +752,43 @@ class DramaSyncE2ETests(unittest.TestCase):
                 self.assertEqual(res_cap.status, "quota_reached")
                 self.assertEqual(res_cap.day_written_files, 2)
                 self.assertEqual(res_cap.new_dramas, {})
+
+                # 7. 校验第一优先级仅合拢搬运 OneDrive 旧集时，战报不误报“本次无存量搬运”且正确拆分来源
+                coloc_result = RunExecutionResult(
+                    date_str="2026-12-09",
+                    started_at="2026-12-09 00:00:00",
+                    ended_at="2026-12-09 00:10:00",
+                    duration_sec=600.0,
+                    dry_run=False,
+                    status="quota_reached",
+                    stop_reason="已达单日最大写入文件数红线 (80/80 集)",
+                    daily_max_bytes=cfg.daily_max_bytes,
+                    daily_max_files=80,
+                    day_written_bytes=1024 * 1024 * 100,
+                    day_written_files=80,
+                    updated_dramas={
+                        "合拢测试剧": {
+                            "new_episodes": [],
+                            "migrated_episodes": list(range(1, 81)),
+                            "extra_files": [],
+                            "bytes": 1024 * 1024 * 100,
+                        }
+                    },
+                )
+                coloc_html = render_html_report(cfg, coloc_result)
+                self.assertIn("OneDrive 存货搬运 80 集", coloc_html)
+                self.assertIn("源站新集下载 0 集", coloc_html)
+                self.assertIn("暂未下载（合拢先达上限）", coloc_html)
+                self.assertNotIn("本次无存量搬运", coloc_html)
+
+                coloc_quota = QuotaLedger(cfg, date_key="2026-12-09")
+                coloc_quota.today["written_bytes"] = 1024 * 1024 * 100
+                coloc_quota.today["written_files"] = 80
+                coloc_quota.today["updated_dramas"] = coloc_result.updated_dramas
+                coloc_md = render_daily_history_markdown(cfg, coloc_quota, coloc_result)
+                self.assertIn("OneDrive 存货搬运 **80** 集", coloc_md)
+                self.assertIn("暂未下载（合拢先达上限）", coloc_md)
+                self.assertNotIn("今日暂无老存货搬运", coloc_md)
         finally:
             server.shutdown()
             server.server_close()
