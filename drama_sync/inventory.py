@@ -180,7 +180,8 @@ def _scan_side_root(
         folder_path = f"{root_dir.rstrip('/')}/{folder.name}"
         canonical_title, is_ended = normalize_drama_title(folder.name)
         mkey = drama_match_key(folder.name)
-        children = client.list_dir(folder_path)
+        # 根目录用配置决定是否强刷，500+ 子目录默认复用 OpenList 缓存大幅提速
+        children = client.list_dir(folder_path, refresh=False)
 
         side = result.get(mkey)
         if side is None:

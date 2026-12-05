@@ -13,7 +13,7 @@ import requests
 
 from .config import AppConfig
 
-_RATE_LIMIT_RE = re.compile(r"(420|429|FLOOD_WAIT|TOO MANY REQUESTS|FLOOD)", re.IGNORECASE)
+_RATE_LIMIT_RE = re.compile(r"(\b420\b|\b429\b|FLOOD_WAIT|TOO MANY REQUESTS)", re.IGNORECASE)
 
 
 class OpenListError(RuntimeError):
@@ -52,6 +52,8 @@ def _contains_rate_limit_signal(status_code: int, code: Optional[int], message: 
         return True
     if code in (420, 429):
         return True
+    if status_code < 400 and code == 200:
+        return False
     combined = f"{message} {body}"
     return bool(_RATE_LIMIT_RE.search(combined))
 
@@ -96,16 +98,20 @@ class OpenListClient:
         except requests.RequestException as exc:
             raise OpenListError(f"连接 OpenList 登录接口失败: {exc}") from exc
 
-        if _contains_rate_limit_signal(resp.status_code, None, resp.text[:300]):
+        if resp.status_code in (420, 429):
             raise RateLimitCircuitBreakerError(f"OpenList 登录触发限流信号: HTTP {resp.status_code}")
 
         try:
             payload = resp.json()
         except ValueError as exc:
+            if _contains_rate_limit_signal(resp.status_code, None, "", resp.text[:300]):
+                raise RateLimitCircuitBreakerError(f"OpenList 登录触发限流信号: HTTP {resp.status_code}") from exc
             raise OpenListError(f"OpenList 登录返回非 JSON 响应 (HTTP {resp.status_code})") from exc
 
         code = payload.get("code")
         msg = str(payload.get("message") or "")
+        if _contains_rate_limit_signal(resp.status_code, code if isinstance(code, int) else None, msg):
+            raise RateLimitCircuitBreakerError(f"OpenList 登录返回限流状态: code={code}, message={msg}")
         if resp.status_code != 200 or code != 200:
             raise OpenListError(f"OpenList 登录失败: code={code}, message={msg}")
 
@@ -137,12 +143,14 @@ class OpenListClient:
         except requests.RequestException as exc:
             raise OpenListError(f"请求 OpenList {endpoint} 网络异常: {exc}") from exc
 
-        if _contains_rate_limit_signal(resp.status_code, None, resp.text[:400]):
+        if resp.status_code in (420, 429):
             raise RateLimitCircuitBreakerError(f"OpenList {endpoint} 触发限流/风控: HTTP {resp.status_code}")
 
         try:
             payload = resp.json()
         except ValueError as exc:
+            if _contains_rate_limit_signal(resp.status_code, None, "", resp.text[:400]):
+                raise RateLimitCircuitBreakerError(f"OpenList {endpoint} 触发限流/风控: HTTP {resp.status_code}") from exc
             raise OpenListError(f"OpenList {endpoint} 返回非 JSON (HTTP {resp.status_code}): {resp.text[:200]}") from exc
 
         code = payload.get("code")
@@ -265,7 +273,7 @@ class OpenListClient:
             except requests.RequestException as exc:
                 raise OpenListError(f"上传至 OpenList 失败 ({remote_path}): {exc}") from exc
 
-            if _contains_rate_limit_signal(resp.status_code, None, resp.text[:400]):
+            if resp.status_code in (420, 429):
                 raise RateLimitCircuitBreakerError(
                     f"上传 {remote_path} 触发限流红线: HTTP {resp.status_code} {resp.text[:200]}"
                 )
@@ -273,6 +281,10 @@ class OpenListClient:
             try:
                 payload = resp.json()
             except ValueError as exc:
+                if _contains_rate_limit_signal(resp.status_code, None, "", resp.text[:400]):
+                    raise RateLimitCircuitBreakerError(
+                        f"上传 {remote_path} 触发限流红线: HTTP {resp.status_code} {resp.text[:200]}"
+                    ) from exc
                 raise OpenListError(
                     f"上传 {remote_path} 返回非 JSON (HTTP {resp.status_code}): {resp.text[:200]}"
                 ) from exc

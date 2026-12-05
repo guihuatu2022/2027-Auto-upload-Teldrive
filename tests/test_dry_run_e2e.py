@@ -56,6 +56,8 @@ class MockBackendState:
             },
             "/Person/duanju/仅老家有的剧": {
                 "第001集.mp4": b"F" * 1024,
+                # 含 420/429 数字大小，回归测试不得误触发 HTTP 200 限流熔断
+                "第002集.mp4": b"G" * 420,
             },
         }
         self.put_calls: List[str] = []
