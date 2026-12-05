@@ -180,8 +180,24 @@ def main(argv: Optional[list[str]] = None) -> int:
             engine = SyncEngine(config, openlist_client, source_client, quota, logger)
             result = engine.execute(dry_run=False)
 
-            write_and_push_history(config, quota, result, logger)
-            send_report_email(config, result, logger, save_preview_on_dry_run=False)
+            try:
+                write_and_push_history(config, quota, result, logger)
+            except Exception as exc:
+                logger.warning("生成/推送每日归档日志异常（不影响发送战报邮件）: %s", exc)
+
+            mail_ok = send_report_email(config, result, logger, save_preview_on_dry_run=False)
+            write_run_status(
+                config.status_file_path,
+                {
+                    "state": result.status,
+                    "started_at": result.started_at,
+                    "ended_at": result.ended_at,
+                    "stop_reason": result.stop_reason,
+                    "day_written_bytes": result.day_written_bytes,
+                    "day_written_files": result.day_written_files,
+                    "mail_sent": mail_ok,
+                },
+            )
 
             if result.status in {"circuit_broken", "error"}:
                 return 1

@@ -992,6 +992,10 @@ class SyncEngine:
             result.duration_sec = time.monotonic() - start_ts
 
             if not dry_run:
+                write_run_status(
+                    self.config.status_file_path,
+                    {"state": "running", "started_at": started_at, "phase": "收工二次盘点与准备发送战报"},
+                )
                 # 任务结束重新盘点一次以获取准确库存快照（如 OpenList 仍可用）
                 try:
                     after_snap = build_dual_inventory(self.openlist, self.config, self.logger, save_manifest=True)

@@ -102,12 +102,19 @@ case "$ACTION" in
     ;;
 
   status)
+    TODAY_CST="$(TZ=Asia/Shanghai date +%F)"
+    SYNC_LOG="$PROJECT_ROOT/logs/sync_${TODAY_CST}.log"
     if is_lock_held; then
       RUNNING_PID="$(cat "$PID_FILE" 2>/dev/null || echo 'unknown')"
       echo "STATE=running"
       echo "PID=${RUNNING_PID}"
       if [[ -f "$STATUS_FILE" ]]; then
         cat "$STATUS_FILE"
+      fi
+      if [[ -f "$SYNC_LOG" ]]; then
+        echo ""
+        echo "=== 今日最新日志 (最后 25 行) ==="
+        tail -n 25 "$SYNC_LOG"
       fi
       exit 0
     fi
@@ -116,6 +123,11 @@ case "$ACTION" in
     echo "STATE=${TODAY_STATUS}"
     if [[ -f "$STATUS_FILE" ]]; then
       cat "$STATUS_FILE"
+    fi
+    if [[ -f "$SYNC_LOG" ]]; then
+      echo ""
+      echo "=== 今日最新日志 (最后 30 行) ==="
+      tail -n 30 "$SYNC_LOG"
     fi
     ;;
 
