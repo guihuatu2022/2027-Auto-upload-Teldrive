@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import requests
 
@@ -365,6 +365,62 @@ class SourceApiClient:
                         else:
                             self.profile.pop("detail_param_key", None)
 
+                        # 检查剧集详情内的 video_api / video_url / video_type 及分集切集方式
+                        if isinstance(inner, dict):
+                            v_api = str(inner.get("video_api") or "")
+                            v_url = str(inner.get("video_url") or "")
+                            v_type = str(inner.get("video_type") or "")
+                            report["video_meta_probe"] = {
+                                "video_type": v_type,
+                                "has_video_key": bool(inner.get("video_key")),
+                                "has_video_iv": bool(inner.get("video_iv")),
+                                "video_api_path": urlparse(v_api).path if v_api else "",
+                                "video_url_path": urlparse(v_url).path if v_url else "",
+                                "video_url_is_relative": bool(v_url and not v_url.startswith("http")),
+                            }
+                            if v_url:
+                                try:
+                                    head_resp = self.session.head(
+                                        self.resolve_url(v_url),
+                                        headers={"User-Agent": self.user_agent},
+                                        allow_redirects=True,
+                                        timeout=self.config.source_api_timeout,
+                                    )
+                                    report["video_meta_probe"]["video_url_head_status"] = head_resp.status_code
+                                    report["video_meta_probe"]["video_url_content_type"] = head_resp.headers.get("Content-Type", "")
+                                    report["video_meta_probe"]["video_url_content_length"] = head_resp.headers.get("Content-Length", "")
+                                except Exception as exc:
+                                    report["video_meta_probe"]["video_url_head_error"] = str(exc)[:120]
+
+                            # 探测切集参数（例如 /api/videos/12?ep=2）或 video_api 是否返回单集播放地址
+                            if "{id}" in path:
+                                base_detail = path.replace("{id}", sample_drama_id)
+                                for ep_param in ("ep", "ep_num", "episode"):
+                                    try:
+                                        st2, d2, _ = self._get_json(base_detail, params={ep_param: 2})
+                                        if st2 == 200 and isinstance(d2, dict):
+                                            in2 = d2.get("data") if isinstance(d2.get("data"), dict) else d2
+                                            u2 = str(in2.get("video_url") or "") if isinstance(in2, dict) else ""
+                                            if u2 and u2 != v_url:
+                                                report["video_meta_probe"]["detail_ep_param"] = ep_param
+                                                self.profile["detail_ep_param"] = ep_param
+                                                break
+                                    except SourceApiError:
+                                        continue
+
+                            if v_api:
+                                for ep_param in ("ep", "ep_num", "episode"):
+                                    try:
+                                        st_api, d_api, _ = self._get_json(v_api, params={ep_param: 2})
+                                        if st_api == 200 and isinstance(d_api, dict):
+                                            in_api = d_api.get("data") if isinstance(d_api.get("data"), dict) else d_api
+                                            if isinstance(in_api, dict):
+                                                report["video_meta_probe"]["video_api_ep_param"] = ep_param
+                                                report["video_meta_probe"]["video_api_response_keys"] = sorted(in_api.keys())
+                                                break
+                                    except SourceApiError:
+                                        continue
+
                         # 若单集未直接返回视频地址，顺带探测播放解析接口
                         sample_ep_item = eps[0] if eps else (
                             (inner.get("episodes") or inner.get("chapters") or [None])[0]
@@ -378,6 +434,7 @@ class SourceApiClient:
                                     drama_id=sample_drama_id,
                                     raw_title="sample",
                                     canonical_title="sample",
+                                    raw=inner if isinstance(inner, dict) else {},
                                 )
                                 resolved_play = self.resolve_episode_url(dummy_drama, ep_obj)
                                 if resolved_play:
@@ -391,7 +448,7 @@ class SourceApiClient:
         return report
 
     def _normalize_episode(self, item: Dict[str, Any], fallback_index: int) -> Optional[SourceEpisode]:
-        ep_num = _first_int(item, ("episode", "ep", "episode_num", "index", "sort", "num", "chapter_num", "seq"), 0)
+        ep_num = _first_int(item, ("ep_num", "episode", "ep", "episode_num", "index", "sort", "num", "chapter_num", "seq"), 0)
         ep_title = _first_str(item, ("title", "name", "episode_title", "chapter_name"))
         if ep_num <= 0 and ep_title:
             parsed = parse_episode_number(ep_title)
@@ -629,9 +686,61 @@ class SourceApiClient:
         return drama
 
     def resolve_episode_url(self, drama: SourceDrama, ep: SourceEpisode) -> str:
-        """若分集暂未直接包含视频地址，则尝试通过播放解析接口获取。"""
+        """若分集暂未直接包含视频地址，则尝试通过详情切集参数、video_api 或播放解析接口获取。"""
         if ep.video_url:
             return ep.video_url
+
+        default_drama_url = self.resolve_url(_first_str(drama.raw, ("video_url",)))
+
+        # 1. 若详情接口支持按 ?ep= / ?ep_num= / ?episode= 切集返回不同 video_url
+        detail_path = self.profile.get("detail_path")
+        if drama.drama_id and detail_path and "{id}" in str(detail_path):
+            base_detail = str(detail_path).replace("{id}", drama.drama_id)
+            ep_params = (
+                [self.profile["detail_ep_param"]]
+                if self.profile.get("detail_ep_param")
+                else ["ep", "ep_num", "episode"]
+            )
+            for ep_param in ep_params:
+                try:
+                    status, data, _ = self._get_json(base_detail, params={ep_param: ep.episode_num})
+                except SourceRateLimitError:
+                    raise
+                except SourceApiError:
+                    continue
+                if status == 200 and isinstance(data, dict):
+                    inner = data.get("data") if isinstance(data.get("data"), dict) else data
+                    if isinstance(inner, dict):
+                        raw_url = _first_str(inner, ("video_url", "play_url", "proxy_url", "url", "mp4_url"))
+                        if raw_url:
+                            candidate = self.resolve_url(raw_url)
+                            # 防止详情接口忽略 ?ep= 参数而对第 2+ 集重复返回第 1 集默认地址
+                            if ep.episode_num == 1 or not default_drama_url or candidate != default_drama_url:
+                                self.profile["detail_ep_param"] = ep_param
+                                self._save_profile()
+                                return candidate
+
+        # 2. 若剧集元数据自带 video_api，尝试拼接集数调用
+        v_api = _first_str(drama.raw, ("video_api",))
+        if v_api:
+            for params in (
+                {"ep": ep.episode_num},
+                {"ep_num": ep.episode_num},
+                {"episode": ep.episode_num},
+                {"id": drama.drama_id, "ep": ep.episode_num},
+            ):
+                try:
+                    status, data, _ = self._get_json(v_api, params=params)
+                except SourceRateLimitError:
+                    raise
+                except SourceApiError:
+                    continue
+                if status == 200 and isinstance(data, dict):
+                    inner = data.get("data") if isinstance(data.get("data"), dict) else data
+                    if isinstance(inner, dict):
+                        raw_url = _first_str(inner, ("video_url", "play_url", "proxy_url", "url", "mp4_url"))
+                        if raw_url:
+                            return self.resolve_url(raw_url)
 
         play_candidates = (
             self.config.source_play_paths
