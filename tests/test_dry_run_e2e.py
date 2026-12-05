@@ -272,7 +272,7 @@ def start_mock_server(state: MockBackendState) -> ThreadingHTTPServer:
                 qs = parse_qs(parsed.query)
                 target_cov = (qs.get("url") or [""])[0]
                 state.cover_downloads.append(target_cov)
-                payload = b"FAKEJPEG"
+                payload = b"\xff\xd8\xff\xe0FAKEJPEG"
                 self.send_response(200)
                 self.send_header("Content-Type", "image/jpeg")
                 self.send_header("Content-Length", str(len(payload)))

@@ -497,8 +497,8 @@ class SyncEngine:
             if ok:
                 poster_tmp = self.config.cache_dir / safe_filename(f"poster_{title}.jpg")
                 try:
-                    written = self.source_api.download_to_file(
-                        src_drama.cover_url, poster_tmp, max_allowed_bytes=self.quota.remaining_bytes, expect_video=False
+                    written = self.source_api.download_cover_to_file(
+                        src_drama, poster_tmp, max_allowed_bytes=self.quota.remaining_bytes
                     )
                     self._upload_and_verify(poster_tmp, f"{target_folder.rstrip('/')}/poster.jpg", written)
                     self.quota.record_write(

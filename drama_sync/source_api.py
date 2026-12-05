@@ -90,6 +90,7 @@ class SourceDrama:
     is_ended: Optional[bool] = None
     total_episodes: int = 0
     cover_url: str = ""
+    raw_cover_url: str = ""
     description: str = ""
     rating: str = ""
     tags: List[str] = field(default_factory=list)
@@ -398,11 +399,34 @@ class SourceApiClient:
                                 report["play_path"] = self.profile.get("play_path") or "/api/play"
                                 report["play_stream_keys"] = list(ep_obj.raw.get("_stream_keys") or [])
                                 report["play_is_hls"] = _is_hls_url(resolved_play)
+                                try:
+                                    m3u8_resp = self.session.get(
+                                        resolved_play,
+                                        headers={"User-Agent": self.user_agent},
+                                        timeout=self.config.source_api_timeout,
+                                    )
+                                    report["play_proxy_status"] = m3u8_resp.status_code
+                                    report["play_proxy_is_m3u8"] = "#EXTM3U" in (m3u8_resp.text[:200] or "")
+                                except Exception as exc:
+                                    report["play_proxy_error"] = str(exc)[:120]
+                                if ep_obj.direct_url and ep_obj.direct_url != resolved_play:
+                                    try:
+                                        d_headers = dict(ep_obj.cdn_headers)
+                                        d_resp = self.session.get(
+                                            ep_obj.direct_url,
+                                            headers=d_headers,
+                                            timeout=self.config.source_api_timeout,
+                                        )
+                                        report["play_direct_status"] = d_resp.status_code
+                                        report["play_direct_is_m3u8"] = "#EXTM3U" in (d_resp.text[:200] or "")
+                                    except Exception as exc:
+                                        report["play_direct_error"] = str(exc)[:120]
                         break
                 if report["detail_path"]:
                     break
 
         if check_cover and sample_cover:
+            report["cover_is_relative"] = not sample_cover.startswith("http")
             try:
                 cov_url = self.resolve_cover_url(sample_cover)
                 cov_resp = self.session.get(
@@ -412,8 +436,28 @@ class SourceApiClient:
                 )
                 report["cover_proxy_status"] = cov_resp.status_code
                 report["cover_proxy_content_type"] = cov_resp.headers.get("Content-Type", "")
+                if cov_resp.status_code != 200:
+                    report["cover_proxy_msg"] = cov_resp.text[:160]
             except Exception as exc:
                 report["cover_proxy_error"] = str(exc)[:120]
+
+            if sample_cover.startswith("http"):
+                try:
+                    dc_resp = self.session.get(
+                        sample_cover,
+                        headers={"User-Agent": self.user_agent},
+                        timeout=self.config.source_api_timeout,
+                    )
+                    report["cover_direct_status"] = dc_resp.status_code
+                    report["cover_direct_content_type"] = dc_resp.headers.get("Content-Type", "")
+                    raw_head = dc_resp.content[:4]
+                    report["cover_direct_is_valid_image"] = (
+                        raw_head.startswith(b"\xff\xd8\xff")
+                        or raw_head.startswith(b"\x89PNG")
+                        or raw_head.startswith(b"RIFF")
+                    )
+                except Exception as exc:
+                    report["cover_direct_error"] = str(exc)[:120]
 
         if report["catalog_path"] or report["detail_path"]:
             self._save_profile()
@@ -510,6 +554,7 @@ class SourceApiClient:
             is_ended=is_ended,
             total_episodes=total_eps,
             cover_url=cover_url,
+            raw_cover_url=cover,
             description=desc,
             rating=rating,
             tags=tags,
@@ -818,6 +863,45 @@ class SourceApiClient:
                 f"视频大小 ({final_size} 字节) 超出今日剩余可用配额 ({max_allowed_bytes} 字节)。"
             )
         return final_size
+
+    def download_cover_to_file(
+        self,
+        drama: SourceDrama,
+        dest_path: Path,
+        max_allowed_bytes: Optional[int] = None,
+    ) -> int:
+        """优先通过 /proxy/img 下载解密封面；若代理返回 403/不可用则回退直连封面并校验图片头。"""
+        candidates: List[str] = []
+        if drama.cover_url:
+            candidates.append(drama.cover_url)
+        if drama.raw_cover_url:
+            direct = self.resolve_url(drama.raw_cover_url)
+            if direct and direct not in candidates:
+                candidates.append(direct)
+
+        last_exc: Optional[Exception] = None
+        for idx, cand in enumerate(candidates):
+            try:
+                written = self.download_to_file(
+                    cand,
+                    dest_path,
+                    max_allowed_bytes=max_allowed_bytes,
+                    expect_video=False,
+                )
+                head = dest_path.read_bytes()[:4]
+                if not (head.startswith(b"\xff\xd8\xff") or head.startswith(b"\x89PNG") or head.startswith(b"RIFF")):
+                    dest_path.unlink(missing_ok=True)
+                    raise SourceApiError("下载到的封面不是有效的 JPEG/PNG/WEBP 图片格式")
+                return written
+            except SourceRateLimitError:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                if idx + 1 < len(candidates):
+                    continue
+        if last_exc:
+            raise last_exc
+        raise SourceApiError("封面地址为空。")
 
     def download_episode_to_file(
         self,
