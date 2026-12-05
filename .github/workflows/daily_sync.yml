@@ -151,51 +151,6 @@ jobs:
             fi
           REMOTE_TOOL_PREP
 
-          if [ -n "${GH_PUSH_TOKEN:-}" ]; then
-            printf '%s\n' "${GH_PUSH_TOKEN}" | ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "bash -s -- '${VPS_PROJECT_DIR}'" <<'REMOTE_GIT_SYNC'
-              set -euo pipefail
-              DIR="$1"
-              TOKEN="$(cat)"
-              cd "${DIR}"
-              ASKPASS_TMP="$(mktemp /tmp/gh_askpass_XXXXXX.sh)"
-              trap 'rm -f "${ASKPASS_TMP}"' EXIT
-              printf '%s\n' '#!/usr/bin/env sh' 'case "$1" in' '  *Username*|*username*) printf "%s\n" "x-access-token" ;;' '  *) printf "%s\n" "$GH_SYNC_TOKEN_ENV" ;;' 'esac' > "${ASKPASS_TMP}"
-              chmod 700 "${ASKPASS_TMP}"
-              export GIT_ASKPASS="${ASKPASS_TMP}"
-              export GIT_TERMINAL_PROMPT=0
-              export GH_SYNC_TOKEN_ENV="${TOKEN}"
-              git fetch origin main
-              if ! git rev-parse --verify HEAD >/dev/null 2>&1; then
-                git reset --hard origin/main
-              else
-                git pull --ff-only origin main || git pull --rebase --autostash origin main || true
-              fi
-            REMOTE_GIT_SYNC
-          fi
-
-          HAS_GIT=$(ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "test -d '${VPS_PROJECT_DIR}/.git' && git -C '${VPS_PROJECT_DIR}' rev-parse --verify HEAD >/dev/null 2>&1 && echo yes || echo no")
-          if [ "$HAS_GIT" = "no" ]; then
-            echo "正在同步最新程序代码到 ${VPS_PROJECT_DIR}..."
-            tar --exclude='.git' --exclude='.env' --exclude='state' --exclude='logs' --exclude='run' --exclude='tmp_downloads' --exclude='history' -cf - . \
-              | ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "tar -xf - -C '${VPS_PROJECT_DIR}'"
-          fi
-
-          ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "bash -s -- '${VPS_PROJECT_DIR}'" <<'REMOTE_PREP'
-            set -euo pipefail
-            DIR="$1"
-            cd "${DIR}"
-            chmod +x scripts/run_detached.sh
-            if [ ! -x ".venv/bin/python3" ]; then
-              echo "首次运行：正在 VPS 上自动创建 .venv 并安装 Python 依赖..."
-              if ! python3 -m venv .venv 2>/dev/null; then
-                sudo -n apt-get update -qq && sudo -n apt-get install -y -qq python3-venv
-                python3 -m venv .venv
-              fi
-              .venv/bin/pip install --upgrade pip >/dev/null
-              .venv/bin/pip install -r requirements.txt
-            fi
-          REMOTE_PREP
-
           # 3. 在 Runner 内存序列化 .env 并通过 SSH 标准输入安全写入 VPS（不在命令行参数与日志中暴露明文）
           python3 - <<'PYEOF' | ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "umask 077 && cat > '${VPS_PROJECT_DIR}/.env.tmp' && chmod 600 '${VPS_PROJECT_DIR}/.env.tmp' && mv '${VPS_PROJECT_DIR}/.env.tmp' '${VPS_PROJECT_DIR}/.env'"
           import json
@@ -253,6 +208,67 @@ jobs:
               print(f"{k}={json.dumps(v, ensure_ascii=False)}")
           PYEOF
           echo "已安全同步最新环境变量至 VPS 的 .env（仅限本机 600 权限读取）。"
+
+          # 4. 若配置了 GH_PUSH_TOKEN，则优先使用 GIT_ASKPASS 从 .env 读取令牌并同步/拉取 origin/main
+          if [ -n "${GH_PUSH_TOKEN:-}" ]; then
+            ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "bash -s -- '${VPS_PROJECT_DIR}'" <<'REMOTE_GIT_SYNC'
+              set -euo pipefail
+              DIR="$1"
+              cd "${DIR}"
+              TOKEN=$(python3 -c '
+          import json
+          for line in open(".env", encoding="utf-8"):
+              if line.startswith("GIT_PUSH_TOKEN="):
+                  val = line.split("=", 1)[1].strip()
+                  try:
+                      print(json.loads(val))
+                  except Exception:
+                      print(val.strip("\"\x27"))
+                  break
+          ')
+              if [ -n "${TOKEN}" ]; then
+                ASKPASS_TMP="$(mktemp /tmp/gh_askpass_XXXXXX.sh)"
+                trap 'rm -f "${ASKPASS_TMP}"' EXIT
+                printf '%s\n' '#!/usr/bin/env sh' 'case "$1" in' '  *Username*|*username*) printf "%s\n" "x-access-token" ;;' '  *) printf "%s\n" "$GH_SYNC_TOKEN_ENV" ;;' 'esac' > "${ASKPASS_TMP}"
+                chmod 700 "${ASKPASS_TMP}"
+                export GIT_ASKPASS="${ASKPASS_TMP}"
+                export GIT_TERMINAL_PROMPT=0
+                export GH_SYNC_TOKEN_ENV="${TOKEN}"
+                if git fetch origin main; then
+                  if ! git rev-parse --verify HEAD >/dev/null 2>&1; then
+                    git checkout -f -B main origin/main
+                  else
+                    git pull --ff-only origin main || git pull --rebase --autostash origin main || true
+                  fi
+                else
+                  echo "::warning::Git 拉取 origin/main 失败，将回退到 tar 方式同步代码。"
+                fi
+              fi
+          REMOTE_GIT_SYNC
+          fi
+
+          HAS_GIT=$(ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "test -d '${VPS_PROJECT_DIR}/.git' && git -C '${VPS_PROJECT_DIR}' rev-parse --verify HEAD >/dev/null 2>&1 && echo yes || echo no")
+          if [ "$HAS_GIT" = "no" ]; then
+            echo "正在同步最新程序代码到 ${VPS_PROJECT_DIR}..."
+            tar --exclude='.git' --exclude='.env' --exclude='state' --exclude='logs' --exclude='run' --exclude='tmp_downloads' --exclude='history' -cf - . \
+              | ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "tar -xf - -C '${VPS_PROJECT_DIR}'"
+          fi
+
+          ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "bash -s -- '${VPS_PROJECT_DIR}'" <<'REMOTE_PREP'
+            set -euo pipefail
+            DIR="$1"
+            cd "${DIR}"
+            chmod +x scripts/run_detached.sh
+            if [ ! -x ".venv/bin/python3" ]; then
+              echo "首次运行：正在 VPS 上自动创建 .venv 并安装 Python 依赖..."
+              if ! python3 -m venv .venv 2>/dev/null; then
+                sudo -n apt-get update -qq && sudo -n apt-get install -y -qq python3-venv
+                python3 -m venv .venv
+              fi
+              .venv/bin/pip install --upgrade pip >/dev/null
+              .venv/bin/pip install -r requirements.txt
+            fi
+          REMOTE_PREP
 
       - name: 通过 SSH 在 VPS 脱离会话触发任务
         id: trigger

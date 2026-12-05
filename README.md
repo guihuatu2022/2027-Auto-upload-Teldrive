@@ -46,10 +46,15 @@
    - **仅当第一、第二优先级全部完成且今日配额仍有余量时**触发；
    - 从源站筛选不在 `manifest.json` 中的新剧（单日候选上限 `DAILY_NEW_DRAMAS_MAX=10`），仅下载今日剩余 GB 与集数配额装得下的集数。
 
-### 5. VPS 本地磁盘安全保护
-- 本地临时目录严格单集流式下载、传完即删，并受 `LOCAL_CACHE_MAX_GB=30` 及最小磁盘余量双重保护，避免撑爆约 `38 GB` 的 VPS 磁盘。
+### 5. VPS 本地磁盘安全保护与快速快照
+- 本地临时目录严格单集流式下载、传完即删，并受 `LOCAL_CACHE_MAX_GB=30` 及最小磁盘余量双重保护，避免撑爆约 `38 GB` 的 VPS 磁盘；
+- 任务收工更新 `manifest.json` 时采用内存增量快照，无需再次全量重扫数百个 OneDrive 目录，大幅缩短收尾耗时并降低风控压力。
 
-### 6. 防 SSH 断线与防重入机制
+### 6. 源站 HLS 转封装与封面本地解密
+- 播放接口（`POST /api/play`）返回 HLS（`.m3u8`）直连流时，自动调用系统 `ffmpeg` 无损转封装为标准 `.mp4`（`-c copy -movflags +faststart`）后再上传；
+- 当源站封面代理返回拦截时，自动回退直连下载加密封面并在本地完成 `AES-128-CBC` 解密，还原有效 `poster.jpg` 后写入网盘。
+
+### 7. 防 SSH 断线与防重入机制
 - `scripts/run_detached.sh` 使用 `setsid nohup ...` 脱离 SSH 会话运行，Python 进程主动忽略 `SIGHUP`；
 - 内核级非阻塞文件锁 `fcntl.flock`（`run/sync.lock`）+ 当日账本状态防重复拉起；
 - GitHub Actions 触发后即使遇到 SSH 网络抖动或断线，**不会中止 VPS 后台任务，也不会拉起第二个同日任务**；VPS 完成任务后会独立发送战报邮件并提交推送每日归档日志。
@@ -76,10 +81,10 @@
 │   ├── lock.py                     # flock 文件锁与状态快照
 │   ├── utils.py                    # 剧名清洗、集数解析、磁盘与时间工具
 │   ├── openlist_client.py          # OpenList HTTP API 客户端（支持 420/429 熔断）
-│   ├── source_api.py               # 短剧源站客户端（HGClient UA 注入与自动探测）
+│   ├── source_api.py               # 短剧源站客户端（UA 注入、ffmpeg HLS 转 MP4 与封面 AES 解密）
 │   ├── inventory.py                # 双盘联合盘点与 manifest.json 生成
 │   ├── quota.py                    # 按北京时间持久化的 daily_quota.json 配额账本
-│   ├── sync_engine.py              # 三级同步调度引擎
+│   ├── sync_engine.py              # 三级同步调度引擎（含收工内存增量快照）
 │   ├── history_logger.py           # 每日归档 history/YYYY-MM-DD.md 与 Git 保活推送
 │   └── mailer.py                   # 北京时间 HTML 卡片战报邮件模块
 ├── history/                        # 每日按日期归档日志目录（自动推送 GitHub 保活）
@@ -91,8 +96,11 @@
 
 ## 三、VPS 部署步骤
 
-### 1. 克隆仓库并安装 Python 依赖
+> **提示**：若使用第五节的 **GitHub Actions 全托管调度**，下方安装 `git`、`ffmpeg`、创建 `.venv` 依赖环境、初始化 Git 仓库、同步代码及 `.env` 均会在首次触发时自动完成，无需手动上 VPS 部署；以下仅用于纯手动本地运行场景。
+
+### 1. 安装系统依赖、克隆仓库并初始化 Python 环境
 ```bash
+sudo apt-get update && sudo apt-get install -y git ffmpeg python3-venv
 git clone <你的公开仓库地址> drama-sync
 cd drama-sync
 python3 -m venv .venv
@@ -127,7 +135,7 @@ git config user.email "bot@users.noreply.github.com"
 ```bash
 .venv/bin/python3 main.py --probe-api
 ```
-若源站采用非标准路由，可将探测结果或已知路径填入 `.env` 中的 `SOURCE_API_CATALOG_PATHS`、`SOURCE_API_DETAIL_PATHS`、`SOURCE_API_PLAY_PATHS`。
+若源站采用非标准路由或需要指定流清晰度/代理策略，可将探测结果或已知参数填入 `.env`（或 GitHub Secrets）中的 `SOURCE_API_CATALOG_PATHS`、`SOURCE_API_DETAIL_PATHS`、`SOURCE_API_PLAY_PATHS`、`SOURCE_API_SEARCH_PATHS`、`SOURCE_STREAM_QUALITY`（默认 `main`）、`SOURCE_USE_PROXY_M3U8`（默认 `false`）。
 
 ### 2. 执行演习测试（`--dry-run`）
 只扫描双盘、查询源站并输出今日三级任务执行计划与预计配额消耗，**不下载视频、不写入网盘、不删源文件、不生成正式归档日志**：
@@ -148,6 +156,7 @@ git config user.email "bot@users.noreply.github.com"
 bash scripts/run_detached.sh start
 bash scripts/run_detached.sh status
 ```
+`status` 会同时展示当前锁状态、`run/status.json` 进度摘要以及当日运行日志 `logs/sync_YYYY-MM-DD.log` 的最新 25~30 行实时输出。
 
 ---
 
