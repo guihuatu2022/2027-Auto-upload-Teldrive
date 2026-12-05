@@ -412,11 +412,11 @@ class SyncEngine:
 
         try:
             self.logger.info("[下载] %s %s", drama.canonical_title, ep_filename)
-            downloaded = self.source_api.download_to_file(
+            downloaded = self.source_api.download_episode_to_file(
+                ep,
                 play_url,
                 local_temp,
                 max_allowed_bytes=self.quota.remaining_bytes,
-                expect_video=True,
             )
             self.source_api.sleep_after_download()
 

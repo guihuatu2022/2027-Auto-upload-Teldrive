@@ -113,7 +113,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             logger.error("执行 --probe-api 前请先在 .env 中配置 SOURCE_API_BASE 与 SOURCE_APP_SECRET。")
             return 2
         source_client = SourceApiClient(config, logger)
-        report = source_client.probe_endpoints()
+        report = source_client.probe_endpoints(check_cover=True)
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
 

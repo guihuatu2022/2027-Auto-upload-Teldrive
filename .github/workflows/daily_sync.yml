@@ -138,6 +138,10 @@ jobs:
             fi
             mkdir -p state logs run tmp_downloads history
             chmod +x scripts/run_detached.sh
+            if ! command -v ffmpeg >/dev/null 2>&1; then
+              echo "首次运行：正在 VPS 上安装 ffmpeg（用于 HLS 视频流转封装 MP4）..."
+              sudo -n apt-get update -qq && sudo -n apt-get install -y -qq ffmpeg
+            fi
             if [ ! -x ".venv/bin/python3" ]; then
               echo "首次运行：正在 VPS 上自动创建 .venv 并安装 Python 依赖..."
               if ! python3 -m venv .venv 2>/dev/null; then

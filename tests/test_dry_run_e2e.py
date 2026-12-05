@@ -104,141 +104,153 @@ def start_mock_server(state: MockBackendState) -> ThreadingHTTPServer:
                 self._send_json(200, {"code": 0, "ok": True})
                 return
 
-            if parsed.path == "/api/dramas":
+            if parsed.path == "/api/videos":
                 qs = parse_qs(parsed.query)
                 page = int((qs.get("page") or ["1"])[0])
                 if page > 1:
-                    self._send_json(200, {"code": 0, "data": {"list": [], "total": 4, "has_more": False}})
+                    self._send_json(
+                        200,
+                        {"code": 0, "data": {"items": [], "pagination": {"page": page, "pages": 1, "size": 20, "total": 3}}},
+                    )
                     return
                 dramas = [
                     {
-                        "id": "d1",
+                        "id": 101,
                         "title": "霸总归来 [已完结]" if state.d1_ended else "霸总归来 [连载中]",
-                        "is_ended": state.d1_ended,
+                        "is_finished": state.d1_ended,
                         "total_episodes": 4,
-                        "cover": "/proxy/cover/d1.jpg",
-                        "rating": "9.1",
+                        "cover": "https://cdn.example.invalid/cover/101.enc",
+                        "score": "9.1",
                         "tags": ["都市", "逆袭"],
-                        "updated_at": "2026-12-05 22:00:00",
+                        "last_ep_at": "2026-12-05 22:00:00",
                         "description": "霸总回归都市逆袭。",
                     },
                     {
-                        "id": "d5",
+                        "id": 105,
                         "title": "重生之(都市)神医",
-                        "is_ended": True,
+                        "is_finished": True,
                         "total_episodes": 1,
                     },
                     {
-                        "id": "d4",
+                        "id": 104,
                         "title": "全新短剧B",
-                        "is_ended": False,
+                        "is_finished": False,
                         "total_episodes": 2,
-                        "cover": "/proxy/cover/d4.jpg",
-                        "rating": "8.6",
+                        "cover": "https://cdn.example.invalid/cover/104.enc",
+                        "score": "8.6",
                         "tags": "甜宠,都市",
-                        "updated_at": "2026-12-05 21:00:00",
+                        "last_ep_at": "2026-12-05 21:00:00",
                         "description": "全新短剧简介",
                     },
                 ]
-                self._send_json(200, {"code": 0, "data": {"list": dramas, "total": len(dramas), "has_more": False}})
+                self._send_json(
+                    200,
+                    {
+                        "code": 0,
+                        "data": {
+                            "items": dramas,
+                            "pagination": {"page": 1, "pages": 1, "size": 20, "total": len(dramas)},
+                        },
+                    },
+                )
                 return
 
             if parsed.path == "/api/search":
                 qs = parse_qs(parsed.query)
-                kw = (qs.get("keyword") or qs.get("q") or [""])[0]
+                kw = (qs.get("q") or [""])[0]
                 if "老剧存货A" in kw:
                     self._send_json(
                         200,
                         {
                             "code": 0,
                             "data": {
-                                "list": [
+                                "items": [
                                     {
-                                        "id": "d2",
+                                        "id": 102,
                                         "title": "老剧存货A",
-                                        "is_ended": True,
+                                        "is_finished": True,
                                         "total_episodes": 2,
-                                        "cover": "/proxy/cover/d2.jpg",
-                                        "rating": "8.8",
+                                        "cover": "https://cdn.example.invalid/cover/102.enc",
+                                        "score": "8.8",
                                         "tags": ["古装", "悬疑"],
-                                        "updated_at": "2026-11-01 10:00:00",
+                                        "last_ep_at": "2026-11-01 10:00:00",
                                         "description": "通过反查接口补全的老剧简介。",
                                     }
-                                ]
+                                ],
+                                "pagination": {"page": 1, "pages": 1, "size": 20, "total": 1},
                             },
                         },
                     )
                     return
-                self._send_json(200, {"code": 0, "data": {"list": []}})
+                self._send_json(200, {"code": 0, "data": {"items": [], "pagination": {"page": 1, "pages": 1, "size": 20, "total": 0}}})
                 return
 
-            if parsed.path == "/api/drama/detail":
-                qs = parse_qs(parsed.query)
-                did = (qs.get("id") or qs.get("drama_id") or [""])[0]
-                if did == "d1":
+            if parsed.path.startswith("/api/videos/"):
+                did = parsed.path.rsplit("/", 1)[-1]
+                if did == "101":
                     self._send_json(
                         200,
                         {
                             "code": 0,
                             "data": {
-                                "id": "d1",
+                                "id": 101,
                                 "title": "霸总归来 [已完结]" if state.d1_ended else "霸总归来 [连载中]",
-                                "is_ended": state.d1_ended,
-                                "cover": "/proxy/cover/d1.jpg",
-                                "rating": "9.1",
+                                "is_finished": state.d1_ended,
+                                "cover": "https://cdn.example.invalid/cover/101.enc",
+                                "score": "9.1",
                                 "tags": ["都市", "逆袭"],
-                                "updated_at": "2026-12-05 22:00:00",
+                                "last_ep_at": "2026-12-05 22:00:00",
                                 "description": "霸总回归都市逆袭。",
                                 "episodes": [
-                                    {"episode": 1, "url": "/proxy/video/d1/1.mp4", "size": 1024},
-                                    {"episode": 2, "url": "/proxy/video/d1/2.mp4", "size": 1024},
-                                    {"episode": 3, "url": "/proxy/video/d1/3.mp4", "size": 1024},
-                                    {"episode": 4, "url": "/proxy/video/d1/4.mp4", "size": 1024},
+                                    {"ep_num": 1, "title": "第1集", "status": 1, "duration": 60},
+                                    {"ep_num": 2, "title": "第2集", "status": 1, "duration": 60},
+                                    {"ep_num": 3, "title": "第3集", "status": 1, "duration": 60},
+                                    {"ep_num": 4, "title": "第4集", "status": 1, "duration": 60},
                                 ],
                             },
                         },
                     )
                     return
-                if did == "d2":
+                if did == "102":
                     self._send_json(
                         200,
                         {
                             "code": 0,
                             "data": {
-                                "id": "d2",
+                                "id": 102,
                                 "title": "老剧存货A",
-                                "is_ended": True,
+                                "is_finished": True,
                                 "total_episodes": 2,
-                                "cover": "/proxy/cover/d2.jpg",
-                                "rating": "8.8",
+                                "cover": "https://cdn.example.invalid/cover/102.enc",
+                                "score": "8.8",
                                 "tags": ["古装", "悬疑"],
-                                "updated_at": "2026-11-01 10:00:00",
+                                "last_ep_at": "2026-11-01 10:00:00",
                                 "description": "通过反查接口补全的老剧简介。",
                                 "episodes": [
-                                    {"episode": 1, "url": "/proxy/video/d2/1.mp4", "size": 2048},
-                                    {"episode": 2, "url": "/proxy/video/d2/2.mp4", "size": 2048},
+                                    {"ep_num": 1, "title": "第1集", "status": 1, "duration": 60},
+                                    {"ep_num": 2, "title": "第2集", "status": 1, "duration": 60},
                                 ],
                             },
                         },
                     )
                     return
-                if did == "d4":
+                if did == "104":
                     self._send_json(
                         200,
                         {
                             "code": 0,
                             "data": {
-                                "id": "d4",
+                                "id": 104,
                                 "title": "全新短剧B",
-                                "is_ended": False,
-                                "cover": "/proxy/cover/d4.jpg",
-                                "rating": "8.6",
+                                "is_finished": False,
+                                "cover": "https://cdn.example.invalid/cover/104.enc",
+                                "score": "8.6",
                                 "tags": "甜宠,都市",
-                                "updated_at": "2026-12-05 21:00:00",
+                                "last_ep_at": "2026-12-05 21:00:00",
                                 "description": "全新短剧简介",
                                 "episodes": [
-                                    {"episode": 1, "url": "/proxy/video/d4/1.mp4", "size": 1024},
-                                    {"episode": 2, "url": "/proxy/video/d4/2.mp4", "size": 1024},
+                                    {"ep_num": 1, "title": "第1集", "status": 1, "duration": 60},
+                                    {"ep_num": 2, "title": "第2集", "status": 1, "duration": 60},
                                 ],
                             },
                         },
@@ -256,8 +268,10 @@ def start_mock_server(state: MockBackendState) -> ThreadingHTTPServer:
                 self.wfile.write(payload)
                 return
 
-            if parsed.path.startswith("/proxy/cover/"):
-                state.cover_downloads.append(parsed.path)
+            if parsed.path == "/proxy/img":
+                qs = parse_qs(parsed.query)
+                target_cov = (qs.get("url") or [""])[0]
+                state.cover_downloads.append(target_cov)
                 payload = b"FAKEJPEG"
                 self.send_response(200)
                 self.send_header("Content-Type", "image/jpeg")
@@ -288,6 +302,29 @@ def start_mock_server(state: MockBackendState) -> ThreadingHTTPServer:
             length = int(self.headers.get("Content-Length") or 0)
             body = self.rfile.read(length) if length > 0 else b"{}"
             req = json.loads(body.decode("utf-8"))
+
+            if self.path == "/api/play":
+                ua = self.headers.get("User-Agent", "")
+                state.observed_user_agents.append(ua)
+                if ua != f"HGClient/{state.expected_secret}":
+                    self._send_json(403, {"code": 403, "message": "forbidden"})
+                    return
+                vid = req.get("id")
+                ep = req.get("ep", 1)
+                self._send_json(
+                    200,
+                    {
+                        "code": 0,
+                        "data": {
+                            "streams": {
+                                "main": f"/proxy/video/{vid}/{ep}.mp4",
+                                "hevc": f"/proxy/video/{vid}/{ep}_hevc.mp4",
+                            },
+                            "cdn": {"authKey": "X-Auth", "authValue": "ok"},
+                        },
+                    },
+                )
+                return
 
             if self.path == "/api/auth/login":
                 self._send_json(200, {"code": 200, "message": "success", "data": {"token": "mock_jwt_token"}})
@@ -436,6 +473,63 @@ class DramaSyncE2ETests(unittest.TestCase):
                 self.assertEqual(cfg.openlist_token, "tok_#123")
                 self.assertEqual(cfg.source_app_secret, 'sec"ret #1')
 
+    def test_hls_proxy_wrapping_and_ffmpeg_invocation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            env_file = root / ".env"
+            env_file.write_text(
+                "\n".join(
+                    [
+                        "OPENLIST_BASE_URL=http://127.0.0.1:5244",
+                        "OPENLIST_TOKEN=tok",
+                        "OPENLIST_TARGET_DIR=/Teldrive[短剧]",
+                        "OPENLIST_LEGACY_DIR=/Person/duanju",
+                        "SOURCE_API_BASE=https://source.invalid",
+                        "SOURCE_APP_SECRET=hls_secret",
+                        f"STATE_DIR={root / 'state'}",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=True):
+                cfg = load_config(project_root=root, env_file=env_file)
+            logger = setup_logger(root / "logs", "2026-12-05")
+            client = SourceApiClient(cfg, logger)
+
+            # 验证外部 HLS 地址被包装为 /proxy/m3u8?url=...
+            wrapped = client.wrap_proxy_m3u8("https://cdn.example.invalid/v/1.m3u8?token=abc")
+            self.assertEqual(
+                wrapped,
+                "https://source.invalid/proxy/m3u8?url=https%3A%2F%2Fcdn.example.invalid%2Fv%2F1.m3u8%3Ftoken%3Dabc",
+            )
+            # 验证外部封面被包装为 /proxy/img?url=...
+            self.assertEqual(
+                client.resolve_cover_url("https://img.example.invalid/a.enc"),
+                "https://source.invalid/proxy/img?url=https%3A%2F%2Fimg.example.invalid%2Fa.enc",
+            )
+
+            # 验证 HLS 下载触发 ffmpeg 并携带 HGClient User-Agent
+            dest = root / "ep1.mp4"
+            with mock.patch("shutil.which", return_value="/usr/bin/ffmpeg"):
+                fake_proc = mock.MagicMock()
+                fake_proc.poll.return_value = 0
+                fake_proc.returncode = 0
+                fake_proc.communicate.return_value = ("", "")
+
+                def fake_popen(cmd: List[str], **kwargs: Any) -> Any:
+                    # 模拟 ffmpeg 写出输出文件
+                    out_path = Path(cmd[-1])
+                    out_path.write_bytes(b"MUXED_MP4_DATA" * 16)
+                    self.assertIn("-user_agent", cmd)
+                    ua_idx = cmd.index("-user_agent")
+                    self.assertEqual(cmd[ua_idx + 1], "HGClient/hls_secret")
+                    return fake_proc
+
+                with mock.patch("subprocess.Popen", side_effect=fake_popen):
+                    written = client.download_to_file(wrapped, dest, max_allowed_bytes=1024 * 1024, expect_video=True)
+            self.assertGreater(written, 0)
+            self.assertTrue(dest.is_file())
+
     def test_dry_run_and_real_sync_and_circuit_breaker(self) -> None:
         secret = "unit_test_secret_token_999"
         state = MockBackendState(secret)
@@ -502,7 +596,7 @@ class DramaSyncE2ETests(unittest.TestCase):
                 self.assertIn("霸总归来", result.updated_dramas)
                 self.assertEqual(result.updated_dramas["霸总归来"]["migrated_episodes"], [3])
                 self.assertEqual(result.updated_dramas["霸总归来"]["new_episodes"], [4])
-                self.assertNotIn("/proxy/cover/d1.jpg", state.cover_downloads)
+                self.assertNotIn("https://cdn.example.invalid/cover/101.enc", state.cover_downloads)
                 bzg_readme = state.files["/Teldrive[短剧]/霸总归来 [连载中]"]["README.md"].decode("utf-8")
                 self.assertIn("![封面](./poster.jpg)", bzg_readme)
                 self.assertIn("9.1", bzg_readme)
@@ -521,7 +615,7 @@ class DramaSyncE2ETests(unittest.TestCase):
                 # Tier 3: 仅下载未收录的 全新短剧B（绝不重复下载全角/半角差异的 重生之(都市)神医 及已有剧）
                 self.assertEqual(list(result.new_dramas.keys()), ["全新短剧B"])
                 self.assertEqual(sorted(result.new_dramas["全新短剧B"]["episodes"]), [1, 2])
-                self.assertIn("/proxy/cover/d4.jpg", state.cover_downloads)
+                self.assertIn("https://cdn.example.invalid/cover/104.enc", state.cover_downloads)
                 new_b_files = state.files["/Teldrive[短剧]/全新短剧B [连载中]"]
                 self.assertIn("poster.jpg", new_b_files)
                 self.assertIn("README.md", new_b_files)
