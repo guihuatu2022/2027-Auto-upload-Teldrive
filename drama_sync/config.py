@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,10 +24,13 @@ def load_dotenv_file(env_path: Path) -> None:
         key, value = line.split("=", 1)
         key = key.strip()
         value = value.strip()
-        if len(value) >= 2 and (
-            (value[0] == '"' and value[-1] == '"')
-            or (value[0] == "'" and value[-1] == "'")
-        ):
+        if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+            try:
+                parsed = json.loads(value)
+                value = parsed if isinstance(parsed, str) else value[1:-1]
+            except ValueError:
+                value = value[1:-1]
+        elif len(value) >= 2 and value[0] == "'" and value[-1] == "'":
             value = value[1:-1]
         elif " #" in value:
             value = value.split(" #", 1)[0].rstrip()

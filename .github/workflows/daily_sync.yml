@@ -15,6 +15,7 @@ on:
           - sync
           - dry-run
           - test-mail
+          - probe-api
           - status
       force:
         description: "是否忽略同日已完成提示强行续跑（仍受当日配额红线保护）"
@@ -31,19 +32,34 @@ jobs:
     timeout-minutes: 45
 
     steps:
+      - name: 检出仓库代码
+        uses: actions/checkout@v4
+
       - name: 校验必要 GitHub Secrets 配置
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}
           VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
           VPS_PROJECT_DIR: ${{ secrets.VPS_PROJECT_DIR }}
+          OPENLIST_BASE_URL: ${{ secrets.OPENLIST_BASE_URL }}
+          OPENLIST_TOKEN: ${{ secrets.OPENLIST_TOKEN }}
+          OPENLIST_USERNAME: ${{ secrets.OPENLIST_USERNAME }}
+          OPENLIST_PASSWORD: ${{ secrets.OPENLIST_PASSWORD }}
+          OPENLIST_TARGET_DIR: ${{ secrets.OPENLIST_TARGET_DIR }}
+          OPENLIST_LEGACY_DIR: ${{ secrets.OPENLIST_LEGACY_DIR }}
+          SOURCE_API_BASE: ${{ secrets.SOURCE_API_BASE }}
+          SOURCE_APP_SECRET: ${{ secrets.SOURCE_APP_SECRET }}
         run: |
-          for var in VPS_HOST VPS_USER VPS_SSH_KEY VPS_PROJECT_DIR; do
+          for var in VPS_HOST VPS_USER VPS_SSH_KEY VPS_PROJECT_DIR OPENLIST_BASE_URL OPENLIST_TARGET_DIR OPENLIST_LEGACY_DIR SOURCE_API_BASE SOURCE_APP_SECRET; do
             if [ -z "${!var}" ]; then
-              echo "缺少 GitHub Secret: $var，请在仓库 Settings -> Secrets and variables -> Actions 中配置。"
+              echo "::error::缺少 GitHub Secret: $var，请在仓库 Settings -> Secrets and variables -> Actions 中配置。"
               exit 1
             fi
           done
+          if [ -z "$OPENLIST_TOKEN" ] && { [ -z "$OPENLIST_USERNAME" ] || [ -z "$OPENLIST_PASSWORD" ]; }; then
+            echo "::error::缺少 OpenList 鉴权配置：请至少设置 OPENLIST_TOKEN，或同时设置 OPENLIST_USERNAME 与 OPENLIST_PASSWORD。"
+            exit 1
+          fi
 
       - name: 初始化 SSH 私钥连接配置
         env:
@@ -53,6 +69,124 @@ jobs:
           chmod 700 ~/.ssh
           printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/vps_id_key
           chmod 600 ~/.ssh/vps_id_key
+
+      - name: 检查 VPS 工程目录与自动同步 .env 配置
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PROJECT_DIR: ${{ secrets.VPS_PROJECT_DIR }}
+          OPENLIST_BASE_URL: ${{ secrets.OPENLIST_BASE_URL }}
+          OPENLIST_TOKEN: ${{ secrets.OPENLIST_TOKEN }}
+          OPENLIST_USERNAME: ${{ secrets.OPENLIST_USERNAME }}
+          OPENLIST_PASSWORD: ${{ secrets.OPENLIST_PASSWORD }}
+          OPENLIST_TARGET_DIR: ${{ secrets.OPENLIST_TARGET_DIR }}
+          OPENLIST_LEGACY_DIR: ${{ secrets.OPENLIST_LEGACY_DIR }}
+          OPENLIST_LIST_REFRESH: ${{ secrets.OPENLIST_LIST_REFRESH }}
+          SOURCE_API_BASE: ${{ secrets.SOURCE_API_BASE }}
+          SOURCE_APP_SECRET: ${{ secrets.SOURCE_APP_SECRET }}
+          SOURCE_API_CATALOG_PATHS: ${{ secrets.SOURCE_API_CATALOG_PATHS }}
+          SOURCE_API_DETAIL_PATHS: ${{ secrets.SOURCE_API_DETAIL_PATHS }}
+          SOURCE_API_PLAY_PATHS: ${{ secrets.SOURCE_API_PLAY_PATHS }}
+          SOURCE_API_SEARCH_PATHS: ${{ secrets.SOURCE_API_SEARCH_PATHS }}
+          DAILY_MAX_GB: ${{ secrets.DAILY_MAX_GB }}
+          DAILY_MAX_FILES: ${{ secrets.DAILY_MAX_FILES }}
+          DAILY_NEW_DRAMAS_MAX: ${{ secrets.DAILY_NEW_DRAMAS_MAX }}
+          LOCAL_CACHE_MAX_GB: ${{ secrets.LOCAL_CACHE_MAX_GB }}
+          UPLOAD_WORKERS: ${{ secrets.UPLOAD_WORKERS }}
+          MAIL_ENABLED: ${{ secrets.MAIL_ENABLED }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USE_SSL: ${{ secrets.SMTP_USE_SSL }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          SMTP_FROM: ${{ secrets.SMTP_FROM }}
+          SMTP_TO: ${{ secrets.SMTP_TO }}
+          GIT_AUTO_PUSH: ${{ secrets.GIT_AUTO_PUSH }}
+        run: |
+          PORT="${VPS_PORT:-22}"
+          SSH_OPTS="-i ~/.ssh/vps_id_key -p ${PORT} -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=3"
+
+          # 1. 若 VPS 尚无代码则自动部署代码文件；若已是 Git 仓库且工作区干净则自动拉取更新；自动初始化 .venv 依赖
+          HAS_CODE=$(ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "test -f '${VPS_PROJECT_DIR}/main.py' && echo yes || echo no")
+          if [ "$HAS_CODE" = "no" ]; then
+            echo "检测到 VPS 目录尚无程序文件，正在自动同步代码到 ${VPS_PROJECT_DIR}..."
+            ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "mkdir -p '${VPS_PROJECT_DIR}'"
+            tar --exclude='.git' --exclude='.env' -cf - . | ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "tar -xf - -C '${VPS_PROJECT_DIR}'"
+          fi
+
+          ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "bash -s" -- "${VPS_PROJECT_DIR}" <<'REMOTE_PREP'
+            set -euo pipefail
+            DIR="$1"
+            cd "${DIR}"
+            if [ -d ".git" ] && [ -z "$(git status --porcelain 2>/dev/null || true)" ]; then
+              git pull --ff-only || true
+            fi
+            chmod +x scripts/run_detached.sh
+            if [ ! -x ".venv/bin/python3" ]; then
+              echo "首次运行：正在 VPS 上自动创建 .venv 并安装 Python 依赖..."
+              python3 -m venv .venv
+              .venv/bin/pip install --upgrade pip >/dev/null
+              .venv/bin/pip install -r requirements.txt
+            fi
+          REMOTE_PREP
+
+          # 2. 在 Runner 内存序列化 .env 并通过 SSH 标准输入安全写入 VPS（不在命令行参数与日志中暴露明文）
+          python3 - <<'PYEOF' | ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "umask 077 && cat > '${VPS_PROJECT_DIR}/.env.tmp' && chmod 600 '${VPS_PROJECT_DIR}/.env.tmp' && mv '${VPS_PROJECT_DIR}/.env.tmp' '${VPS_PROJECT_DIR}/.env'"
+          import json
+          import os
+
+          def get_val(key, default=""):
+              val = os.environ.get(key, "").strip()
+              return val if val else default
+
+          smtp_user = get_val("SMTP_USER")
+          smtp_port = get_val("SMTP_PORT", "465")
+          smtp_ssl_default = "true" if smtp_port == "465" else "false"
+          mail_enabled_default = "true" if (get_val("SMTP_HOST") and smtp_user and get_val("SMTP_PASS") and get_val("SMTP_TO")) else "false"
+
+          entries = [
+              ("OPENLIST_BASE_URL", get_val("OPENLIST_BASE_URL")),
+              ("OPENLIST_TOKEN", get_val("OPENLIST_TOKEN")),
+              ("OPENLIST_USERNAME", get_val("OPENLIST_USERNAME")),
+              ("OPENLIST_PASSWORD", get_val("OPENLIST_PASSWORD")),
+              ("OPENLIST_TARGET_DIR", get_val("OPENLIST_TARGET_DIR")),
+              ("OPENLIST_LEGACY_DIR", get_val("OPENLIST_LEGACY_DIR")),
+              ("OPENLIST_LIST_REFRESH", get_val("OPENLIST_LIST_REFRESH", "true")),
+              ("SOURCE_API_BASE", get_val("SOURCE_API_BASE")),
+              ("SOURCE_APP_SECRET", get_val("SOURCE_APP_SECRET")),
+              ("SOURCE_API_CATALOG_PATHS", get_val("SOURCE_API_CATALOG_PATHS")),
+              ("SOURCE_API_DETAIL_PATHS", get_val("SOURCE_API_DETAIL_PATHS")),
+              ("SOURCE_API_PLAY_PATHS", get_val("SOURCE_API_PLAY_PATHS")),
+              ("SOURCE_API_SEARCH_PATHS", get_val("SOURCE_API_SEARCH_PATHS")),
+              ("DAILY_MAX_GB", get_val("DAILY_MAX_GB", "15")),
+              ("DAILY_MAX_FILES", get_val("DAILY_MAX_FILES", "80")),
+              ("DAILY_NEW_DRAMAS_MAX", get_val("DAILY_NEW_DRAMAS_MAX", "10")),
+              ("UPLOAD_WORKERS", get_val("UPLOAD_WORKERS", "1")),
+              ("UPLOAD_DELAY_MIN", "2.0"),
+              ("UPLOAD_DELAY_MAX", "4.0"),
+              ("DOWNLOAD_DELAY_MIN", "2.0"),
+              ("DOWNLOAD_DELAY_MAX", "5.0"),
+              ("LOCAL_CACHE_MAX_GB", get_val("LOCAL_CACHE_MAX_GB", "30")),
+              ("CIRCUIT_BREAKER_MAX_FAILURES", "3"),
+              ("MIGRATE_AUX_FILES", "true"),
+              ("MAIL_ENABLED", get_val("MAIL_ENABLED", mail_enabled_default)),
+              ("SMTP_HOST", get_val("SMTP_HOST")),
+              ("SMTP_PORT", smtp_port),
+              ("SMTP_USE_SSL", get_val("SMTP_USE_SSL", smtp_ssl_default)),
+              ("SMTP_USER", smtp_user),
+              ("SMTP_PASS", get_val("SMTP_PASS")),
+              ("SMTP_FROM", get_val("SMTP_FROM", smtp_user)),
+              ("SMTP_TO", get_val("SMTP_TO")),
+              ("GIT_AUTO_PUSH", get_val("GIT_AUTO_PUSH", "true")),
+              ("GIT_REMOTE", "origin"),
+              ("GIT_BRANCH", "main"),
+              ("TZ_NAME", "Asia/Shanghai"),
+          ]
+          for k, v in entries:
+              print(f"{k}={json.dumps(v, ensure_ascii=False)}")
+          PYEOF
+          echo "已安全同步最新环境变量至 VPS 的 .env（仅限本机 600 权限读取）。"
 
       - name: 通过 SSH 在 VPS 脱离会话触发任务
         id: trigger
@@ -73,6 +207,9 @@ jobs:
           elif [ "$MODE" = "test-mail" ]; then
             ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "cd '${VPS_PROJECT_DIR}' && bash scripts/run_detached.sh test-mail"
             exit 0
+          elif [ "$MODE" = "probe-api" ]; then
+            ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "cd '${VPS_PROJECT_DIR}' && bash scripts/run_detached.sh probe-api"
+            exit 0
           elif [ "$MODE" = "status" ]; then
             ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "cd '${VPS_PROJECT_DIR}' && bash scripts/run_detached.sh status"
             exit 0
@@ -84,7 +221,7 @@ jobs:
           fi
 
           set +e
-          ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "cd '${VPS_PROJECT_DIR}' && chmod +x scripts/run_detached.sh && bash scripts/run_detached.sh start ${EXTRA_ARG}"
+          ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "cd '${VPS_PROJECT_DIR}' && bash scripts/run_detached.sh start ${EXTRA_ARG}"
           RC=$?
           set -e
           if [ $RC -ne 0 ]; then

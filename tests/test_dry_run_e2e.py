@@ -413,6 +413,29 @@ class DramaSyncE2ETests(unittest.TestCase):
         self.assertEqual(parse_episode_number("第003集.mp4"), 3)
         self.assertEqual(parse_episode_number("EP12.mp4"), 12)
 
+    def test_json_quoted_dotenv_loading(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            env_file = root / ".env"
+            env_file.write_text(
+                "\n".join(
+                    [
+                        'OPENLIST_BASE_URL="http://127.0.0.1:5244"',
+                        'OPENLIST_TOKEN="tok_#123"',
+                        'OPENLIST_TARGET_DIR="/Teldrive[短剧]"',
+                        'OPENLIST_LEGACY_DIR="/Person/duanju"',
+                        'SOURCE_API_BASE="https://example.invalid"',
+                        'SOURCE_APP_SECRET="sec\\"ret #1"',
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=True):
+                cfg = load_config(project_root=root, env_file=env_file)
+                self.assertEqual(cfg.openlist_target_dir, "/Teldrive[短剧]")
+                self.assertEqual(cfg.openlist_token, "tok_#123")
+                self.assertEqual(cfg.source_app_secret, 'sec"ret #1')
+
     def test_dry_run_and_real_sync_and_circuit_breaker(self) -> None:
         secret = "unit_test_secret_token_999"
         state = MockBackendState(secret)
