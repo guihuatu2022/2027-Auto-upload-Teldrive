@@ -27,11 +27,11 @@ DEFAULT_PROBE_PATHS = [
 ]
 
 DEFAULT_CATALOG_PATHS = [
+    "/api/videos",
     "/api/dramas",
     "/api/drama/list",
-    "/api/list",
-    "/api/videos",
     "/api/video/list",
+    "/api/list",
     "/api/shortplay/list",
     "/api/series/list",
     "/api/updates",
@@ -42,17 +42,36 @@ DEFAULT_CATALOG_PATHS = [
 ]
 
 DEFAULT_DETAIL_PATHS = [
+    "/api/videos/{id}/episodes",
+    "/api/videos/{id}",
+    "/api/videos/{id}/detail",
+    "/api/videos/{id}/chapters",
+    "/api/video/{id}/episodes",
+    "/api/video/{id}",
+    "/api/videos/detail",
+    "/api/video/detail",
+    "/api/video/episodes",
+    "/api/video/info",
+    "/api/episodes",
+    "/api/chapters",
     "/api/drama/detail",
     "/api/drama/info",
     "/api/drama/episodes",
+    "/api/dramas/{id}",
+    "/api/dramas/{id}/episodes",
     "/api/detail",
     "/api/info",
-    "/api/episodes",
     "/api/series/detail",
-    "/api/chapters",
 ]
 
 DEFAULT_PLAY_PATHS = [
+    "/api/videos/{id}/play",
+    "/api/videos/{id}/episodes/{ep}",
+    "/api/videos/{id}/episodes/{ep}/play",
+    "/api/episodes/{ep_id}/play",
+    "/api/episodes/{ep_id}",
+    "/api/videos/play",
+    "/api/video/play",
     "/api/play",
     "/api/video/url",
     "/api/episode/url",
@@ -61,7 +80,9 @@ DEFAULT_PLAY_PATHS = [
 ]
 
 DEFAULT_SEARCH_PATHS = [
+    "/api/videos",
     "/api/search",
+    "/api/videos/search",
     "/api/drama/search",
     "/api/dramas/search",
     "/api/dramas",
@@ -303,23 +324,65 @@ class SourceApiClient:
 
         if sample_drama_id:
             for path in detail_candidates:
-                for param_key in ("id", "drama_id", "book_id", "series_id"):
+                attempts: List[Tuple[str, Optional[Dict[str, Any]]]] = []
+                if "{id}" in path:
+                    attempts.append((path.replace("{id}", sample_drama_id), None))
+                else:
+                    for param_key in ("id", "video_id", "drama_id", "book_id", "series_id", "vid"):
+                        attempts.append((path, {param_key: sample_drama_id}))
+
+                for req_path, params in attempts:
                     try:
-                        status, data, _ = self._get_json(path, params={param_key: sample_drama_id})
+                        status, data, _ = self._get_json(req_path, params=params)
                     except SourceRateLimitError:
                         raise
                     except SourceApiError:
                         continue
-                    if status == 200 and isinstance(data, dict):
-                        eps, _, _ = _extract_list_and_total(data)
-                        inner = data.get("data") if isinstance(data.get("data"), dict) else data
-                        if eps or (isinstance(inner, dict) and any(k in inner for k in ("episodes", "chapters", "title", "name"))):
-                            report["detail_path"] = path
-                            report["detail_param_key"] = param_key
-                            report["detail_sample_keys"] = sorted(inner.keys()) if isinstance(inner, dict) else []
-                            self.profile["detail_path"] = path
-                            self.profile["detail_param_key"] = param_key
-                            break
+                    if status != 200 or data is None:
+                        continue
+                    eps, _, _ = _extract_list_and_total(data)
+                    inner = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), dict) else data
+                    if isinstance(inner, dict):
+                        report["probe_hits"].append(
+                            {"path": req_path, "status": status, "keys": sorted(inner.keys())[:15]}
+                        )
+                    elif isinstance(data, list) and data:
+                        report["probe_hits"].append({"path": req_path, "status": status, "keys": ["<list>"]})
+                    if eps or (
+                        isinstance(inner, dict)
+                        and any(k in inner for k in ("episodes", "chapters", "play_list", "videos", "url", "video_url"))
+                    ):
+                        report["detail_path"] = path
+                        if params:
+                            report["detail_param_key"] = next(iter(params.keys()))
+                        if isinstance(inner, dict):
+                            report["detail_sample_keys"] = sorted(inner.keys())
+                        if eps:
+                            report["episode_sample_keys"] = sorted(eps[0].keys())
+                        self.profile["detail_path"] = path
+                        if params:
+                            self.profile["detail_param_key"] = next(iter(params.keys()))
+                        else:
+                            self.profile.pop("detail_param_key", None)
+
+                        # 若单集未直接返回视频地址，顺带探测播放解析接口
+                        sample_ep_item = eps[0] if eps else (
+                            (inner.get("episodes") or inner.get("chapters") or [None])[0]
+                            if isinstance(inner, dict)
+                            else None
+                        )
+                        if isinstance(sample_ep_item, dict):
+                            ep_obj = self._normalize_episode(sample_ep_item, 1)
+                            if ep_obj and not ep_obj.video_url:
+                                dummy_drama = SourceDrama(
+                                    drama_id=sample_drama_id,
+                                    raw_title="sample",
+                                    canonical_title="sample",
+                                )
+                                resolved_play = self.resolve_episode_url(dummy_drama, ep_obj)
+                                if resolved_play:
+                                    report["play_path"] = self.profile.get("play_path")
+                        break
                 if report["detail_path"]:
                     break
 
@@ -367,7 +430,7 @@ class SourceApiClient:
         cover_url = self.resolve_url(cover) if cover else ""
         desc = _first_str(item, ("description", "intro", "summary", "desc", "synopsis", "plot"))
         rating = _first_str(item, ("score", "rating", "rate", "douban_score", "star", "grade"))
-        updated_at = _first_str(item, ("updated_at", "update_time", "last_update", "mtime", "modified"))
+        updated_at = _first_str(item, ("updated_at", "update_time", "last_ep_at", "new_at", "last_update", "mtime", "modified"))
 
         tags: List[str] = []
         for tag_key in ("tags", "tag_list", "categories", "category", "genre", "type_name", "label"):
@@ -469,7 +532,7 @@ class SourceApiClient:
             + [p for p in DEFAULT_SEARCH_PATHS if p != self.profile.get("search_path")]
         )
         for path in search_candidates:
-            for param_key in ("keyword", "q", "title", "name"):
+            for param_key in ("keyword", "q", "search", "title", "name"):
                 try:
                     status, data, _ = self._get_json(path, params={param_key: cleaned_title})
                 except SourceRateLimitError:
@@ -513,16 +576,19 @@ class SourceApiClient:
         param_keys = (
             [self.profile["detail_param_key"]]
             if self.profile.get("detail_param_key")
-            else ["id", "drama_id", "book_id", "series_id"]
+            else ["id", "video_id", "drama_id", "book_id", "series_id", "vid"]
         )
 
         for path in detail_candidates:
             attempts: List[Tuple[str, Optional[Dict[str, Any]]]] = []
             if drama.drama_id:
-                for pkey in param_keys:
-                    attempts.append((path, {pkey: drama.drama_id}))
-                attempts.append((f"{path.rstrip('/')}/{drama.drama_id}", None))
-            else:
+                if "{id}" in path:
+                    attempts.append((path.replace("{id}", drama.drama_id), None))
+                else:
+                    for pkey in param_keys:
+                        attempts.append((path, {pkey: drama.drama_id}))
+                    attempts.append((f"{path.rstrip('/')}/{drama.drama_id}", None))
+            elif "{id}" not in path:
                 attempts.append((path, {"title": drama.canonical_title, "keyword": drama.canonical_title}))
 
             for req_path, params in attempts:
@@ -573,28 +639,47 @@ class SourceApiClient:
             + [p for p in DEFAULT_PLAY_PATHS if p != self.profile.get("play_path")]
         )
         for path in play_candidates:
-            params: Dict[str, Any] = {"episode": ep.episode_num}
-            if drama.drama_id:
-                params["drama_id"] = drama.drama_id
-                params["id"] = drama.drama_id
-            if ep.episode_id:
-                params["episode_id"] = ep.episode_id
-                params["vid"] = ep.episode_id
-            try:
-                status, data, _ = self._get_json(path, params=params)
-            except SourceRateLimitError:
-                raise
-            except SourceApiError:
-                continue
-            if status != 200 or not isinstance(data, dict):
-                continue
-            inner = data.get("data") if isinstance(data.get("data"), dict) else data
-            if isinstance(inner, dict):
-                raw_url = _first_str(inner, ("video_url", "play_url", "proxy_url", "url", "mp4_url", "src"))
-                if raw_url:
-                    self.profile["play_path"] = path
-                    self._save_profile()
-                    return self.resolve_url(raw_url)
+            attempts: List[Tuple[str, Optional[Dict[str, Any]]]] = []
+            if "{id}" in path or "{ep}" in path or "{ep_id}" in path:
+                if "{id}" in path and not drama.drama_id:
+                    continue
+                if "{ep_id}" in path and not ep.episode_id:
+                    continue
+                filled = (
+                    path.replace("{id}", drama.drama_id)
+                    .replace("{ep}", str(ep.episode_num))
+                    .replace("{ep_id}", ep.episode_id)
+                )
+                attempts.append((filled, None))
+                if drama.drama_id:
+                    attempts.append((filled, {"episode": ep.episode_num, "ep": ep.episode_num}))
+            else:
+                params: Dict[str, Any] = {"episode": ep.episode_num, "ep": ep.episode_num}
+                if drama.drama_id:
+                    params["video_id"] = drama.drama_id
+                    params["drama_id"] = drama.drama_id
+                    params["id"] = drama.drama_id
+                if ep.episode_id:
+                    params["episode_id"] = ep.episode_id
+                    params["vid"] = ep.episode_id
+                attempts.append((path, params))
+
+            for req_path, params in attempts:
+                try:
+                    status, data, _ = self._get_json(req_path, params=params)
+                except SourceRateLimitError:
+                    raise
+                except SourceApiError:
+                    continue
+                if status != 200 or not isinstance(data, dict):
+                    continue
+                inner = data.get("data") if isinstance(data.get("data"), dict) else data
+                if isinstance(inner, dict):
+                    raw_url = _first_str(inner, ("video_url", "play_url", "proxy_url", "url", "mp4_url", "src", "stream_url"))
+                    if raw_url:
+                        self.profile["play_path"] = path
+                        self._save_profile()
+                        return self.resolve_url(raw_url)
         return ""
 
     def head_content_length(self, url: str) -> int:
