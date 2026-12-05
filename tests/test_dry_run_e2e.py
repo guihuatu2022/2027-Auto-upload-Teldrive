@@ -530,6 +530,69 @@ class DramaSyncE2ETests(unittest.TestCase):
             self.assertGreater(written, 0)
             self.assertTrue(dest.is_file())
 
+    def test_aes_cover_decryption(self) -> None:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        from drama_sync.source_api import _IMG_AES_IV, _IMG_AES_KEY, SourceDrama, _decrypt_aes128_cbc_cover
+
+        plain_jpg = b"\xff\xd8\xff\xe0" + (b"\x11" * 28)
+        encryptor = Cipher(algorithms.AES(_IMG_AES_KEY), modes.CBC(_IMG_AES_IV)).encryptor()
+        cipher_jpg = encryptor.update(plain_jpg) + encryptor.finalize()
+        self.assertNotEqual(cipher_jpg[:4], b"\xff\xd8\xff\xe0")
+        decrypted = _decrypt_aes128_cbc_cover(cipher_jpg)
+        self.assertEqual(decrypted, plain_jpg)
+
+        # 验证端到端 download_cover_to_file 对加密封面自动解密
+        secret = "cover_test_secret"
+        state = MockBackendState(secret)
+        server = start_mock_server(state)
+        base_url = f"http://127.0.0.1:{server.server_port}"
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                env_file = root / ".env"
+                env_file.write_text(
+                    "\n".join(
+                        [
+                            f"OPENLIST_BASE_URL={base_url}",
+                            "OPENLIST_TOKEN=tok",
+                            "OPENLIST_TARGET_DIR=/Teldrive[短剧]",
+                            "OPENLIST_LEGACY_DIR=/Person/duanju",
+                            f"SOURCE_API_BASE={base_url}",
+                            f"SOURCE_APP_SECRET={secret}",
+                            f"STATE_DIR={root / 'state'}",
+                        ]
+                    ),
+                    encoding="utf-8",
+                )
+                with mock.patch.dict(os.environ, {}, clear=True):
+                    cfg = load_config(project_root=root, env_file=env_file)
+                logger = setup_logger(root / "logs", "2026-12-05")
+                client = SourceApiClient(cfg, logger)
+
+                # 通过 monkeypatch requests.Session.get 模拟直连返回加密流、代理返回 403
+                drama = SourceDrama(
+                    drama_id="999",
+                    raw_title="加密封面测试",
+                    canonical_title="加密封面测试",
+                    cover_url=f"{base_url}/proxy/img?url=https%3A%2F%2Fpic.example.invalid%2F1.enc",
+                    raw_cover_url="https://pic.example.invalid/1.enc",
+                )
+                fake_resp = mock.MagicMock()
+                fake_resp.status_code = 200
+                fake_resp.headers = {"Content-Type": "binary/octet-stream", "Content-Length": str(len(cipher_jpg))}
+                fake_resp.iter_content.return_value = [cipher_jpg]
+                fake_resp.__enter__.return_value = fake_resp
+                fake_resp.__exit__.return_value = False
+
+                with mock.patch.object(client.session, "get", return_value=fake_resp):
+                    out_cover = root / "poster.jpg"
+                    written = client.download_cover_to_file(drama, out_cover)
+                self.assertEqual(written, len(plain_jpg))
+                self.assertEqual(out_cover.read_bytes(), plain_jpg)
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_dry_run_and_real_sync_and_circuit_breaker(self) -> None:
         secret = "unit_test_secret_token_999"
         state = MockBackendState(secret)

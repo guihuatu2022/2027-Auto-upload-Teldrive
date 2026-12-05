@@ -52,6 +52,51 @@ DEFAULT_SEARCH_PATHS = [
 _ENDED_VALUES = {"1", "true", "ended", "finished", "completed", "complete", "已完结", "完结", "全集"}
 _ONGOING_VALUES = {"0", "false", "ongoing", "serial", "updating", "连载中", "更新中", "连载"}
 
+_IMG_AES_KEY = b"f5d965df75336270"
+_IMG_AES_IV = b"97b60394abc2fbe1"
+
+
+def _is_valid_image_bytes(data: bytes) -> bool:
+    head = data[:4]
+    return head.startswith(b"\xff\xd8\xff") or head.startswith(b"\x89PNG") or head.startswith(b"RIFF")
+
+
+def _decrypt_aes128_cbc_cover(cipher_bytes: bytes) -> bytes:
+    """使用与源站图床一致的 AES-128-CBC 无填充解密封面字节流。"""
+    if not cipher_bytes or len(cipher_bytes) % 16 != 0:
+        return cipher_bytes
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+        cipher = Cipher(algorithms.AES(_IMG_AES_KEY), modes.CBC(_IMG_AES_IV))
+        decryptor = cipher.decryptor()
+        return decryptor.update(cipher_bytes) + decryptor.finalize()
+    except Exception:
+        pass
+
+    openssl_bin = shutil.which("openssl")
+    if not openssl_bin:
+        return cipher_bytes
+    proc = subprocess.run(
+        [
+            openssl_bin,
+            "enc",
+            "-d",
+            "-aes-128-cbc",
+            "-nopad",
+            "-K",
+            _IMG_AES_KEY.hex(),
+            "-iv",
+            _IMG_AES_IV.hex(),
+        ],
+        input=cipher_bytes,
+        capture_output=True,
+        timeout=15,
+    )
+    if proc.returncode == 0 and proc.stdout:
+        return proc.stdout
+    return cipher_bytes
+
 
 class SourceApiError(RuntimeError):
     """短剧源站接口异常。"""
@@ -400,27 +445,18 @@ class SourceApiClient:
                                 report["play_stream_keys"] = list(ep_obj.raw.get("_stream_keys") or [])
                                 report["play_is_hls"] = _is_hls_url(resolved_play)
                                 try:
+                                    d_headers = dict(ep_obj.cdn_headers)
+                                    if resolved_play.startswith(self.base_url):
+                                        d_headers["User-Agent"] = self.user_agent
                                     m3u8_resp = self.session.get(
                                         resolved_play,
-                                        headers={"User-Agent": self.user_agent},
+                                        headers=d_headers,
                                         timeout=self.config.source_api_timeout,
                                     )
-                                    report["play_proxy_status"] = m3u8_resp.status_code
-                                    report["play_proxy_is_m3u8"] = "#EXTM3U" in (m3u8_resp.text[:200] or "")
+                                    report["play_direct_status"] = m3u8_resp.status_code
+                                    report["play_direct_is_m3u8"] = "#EXTM3U" in (m3u8_resp.text[:200] or "")
                                 except Exception as exc:
-                                    report["play_proxy_error"] = str(exc)[:120]
-                                if ep_obj.direct_url and ep_obj.direct_url != resolved_play:
-                                    try:
-                                        d_headers = dict(ep_obj.cdn_headers)
-                                        d_resp = self.session.get(
-                                            ep_obj.direct_url,
-                                            headers=d_headers,
-                                            timeout=self.config.source_api_timeout,
-                                        )
-                                        report["play_direct_status"] = d_resp.status_code
-                                        report["play_direct_is_m3u8"] = "#EXTM3U" in (d_resp.text[:200] or "")
-                                    except Exception as exc:
-                                        report["play_direct_error"] = str(exc)[:120]
+                                    report["play_direct_error"] = str(exc)[:120]
                         break
                 if report["detail_path"]:
                     break
@@ -450,12 +486,10 @@ class SourceApiClient:
                     )
                     report["cover_direct_status"] = dc_resp.status_code
                     report["cover_direct_content_type"] = dc_resp.headers.get("Content-Type", "")
-                    raw_head = dc_resp.content[:4]
-                    report["cover_direct_is_valid_image"] = (
-                        raw_head.startswith(b"\xff\xd8\xff")
-                        or raw_head.startswith(b"\x89PNG")
-                        or raw_head.startswith(b"RIFF")
-                    )
+                    report["cover_direct_is_valid_image"] = _is_valid_image_bytes(dc_resp.content)
+                    if not report["cover_direct_is_valid_image"] and dc_resp.status_code == 200:
+                        decrypted = _decrypt_aes128_cbc_cover(dc_resp.content)
+                        report["cover_decrypted_valid_image"] = _is_valid_image_bytes(decrypted)
                 except Exception as exc:
                     report["cover_direct_error"] = str(exc)[:120]
 
@@ -870,32 +904,37 @@ class SourceApiClient:
         dest_path: Path,
         max_allowed_bytes: Optional[int] = None,
     ) -> int:
-        """优先通过 /proxy/img 下载解密封面；若代理返回 403/不可用则回退直连封面并校验图片头。"""
+        """下载封面图并自动完成 AES-128-CBC 本地解密（若直连失败再回退 /proxy/img）。"""
         candidates: List[str] = []
-        if drama.cover_url:
-            candidates.append(drama.cover_url)
         if drama.raw_cover_url:
             direct = self.resolve_url(drama.raw_cover_url)
-            if direct and direct not in candidates:
+            if direct:
                 candidates.append(direct)
+        if drama.cover_url and drama.cover_url not in candidates:
+            candidates.append(drama.cover_url)
 
         last_exc: Optional[Exception] = None
         for idx, cand in enumerate(candidates):
             try:
-                written = self.download_to_file(
+                self.download_to_file(
                     cand,
                     dest_path,
                     max_allowed_bytes=max_allowed_bytes,
                     expect_video=False,
                 )
-                head = dest_path.read_bytes()[:4]
-                if not (head.startswith(b"\xff\xd8\xff") or head.startswith(b"\x89PNG") or head.startswith(b"RIFF")):
-                    dest_path.unlink(missing_ok=True)
-                    raise SourceApiError("下载到的封面不是有效的 JPEG/PNG/WEBP 图片格式")
-                return written
+                raw_bytes = dest_path.read_bytes()
+                if _is_valid_image_bytes(raw_bytes):
+                    return len(raw_bytes)
+                decrypted = _decrypt_aes128_cbc_cover(raw_bytes)
+                if _is_valid_image_bytes(decrypted):
+                    dest_path.write_bytes(decrypted)
+                    return len(decrypted)
+                dest_path.unlink(missing_ok=True)
+                raise SourceApiError("下载到的封面既非明文图片也无法用 AES-128-CBC 解密还原")
             except SourceRateLimitError:
                 raise
             except Exception as exc:
+                dest_path.unlink(missing_ok=True)
                 last_exc = exc
                 if idx + 1 < len(candidates):
                     continue
@@ -910,7 +949,7 @@ class SourceApiClient:
         dest_path: Path,
         max_allowed_bytes: Optional[int] = None,
     ) -> int:
-        """下载单集视频（支持 HLS 代理流 / 直连流转封装 MP4 与直链 MP4）。"""
+        """下载单集视频（优先直连 HLS/MP4，失败时自动尝试代理流回退）。"""
         resolved = self.resolve_url(play_url)
         if not resolved:
             raise SourceApiError("下载地址为空。")
@@ -920,8 +959,14 @@ class SourceApiClient:
             part_path = dest_path.with_name(dest_path.stem + ".part.mp4")
             if part_path.exists():
                 part_path.unlink()
+            is_proxy = resolved.startswith(f"{self.base_url}/proxy/")
             try:
-                written = self._run_ffmpeg_hls(resolved, part_path, max_allowed_bytes=max_allowed_bytes)
+                written = self._run_ffmpeg_hls(
+                    resolved,
+                    part_path,
+                    max_allowed_bytes=max_allowed_bytes,
+                    extra_headers=(None if is_proxy else (ep.cdn_headers or None)),
+                )
                 part_path.replace(dest_path)
                 return written
             except QuotaPrecheckExceededError:
@@ -929,14 +974,19 @@ class SourceApiClient:
                 raise
             except SourceApiError as exc:
                 part_path.unlink(missing_ok=True)
-                # 若代理 /proxy/m3u8 失败且存在直连地址，自动回退直连（附带 cdn headers）
-                if ep.direct_url and ep.direct_url != resolved:
-                    self.logger.warning("代理流下载失败，尝试回退 CDN 直连流: %s", exc)
+                fallback_url = (
+                    ep.direct_url
+                    if (is_proxy and ep.direct_url and ep.direct_url != resolved)
+                    else (self.wrap_proxy_m3u8(resolved) if not is_proxy else "")
+                )
+                if fallback_url and fallback_url != resolved:
+                    self.logger.warning("主线路下载失败，尝试回退备用线路: %s", exc)
+                    fb_is_proxy = fallback_url.startswith(f"{self.base_url}/proxy/")
                     written = self._run_ffmpeg_hls(
-                        ep.direct_url,
+                        fallback_url,
                         part_path,
                         max_allowed_bytes=max_allowed_bytes,
-                        extra_headers=ep.cdn_headers or None,
+                        extra_headers=(None if fb_is_proxy else (ep.cdn_headers or None)),
                     )
                     part_path.replace(dest_path)
                     return written

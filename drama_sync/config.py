@@ -109,7 +109,7 @@ class AppConfig:
     source_detail_paths: List[str] = field(default_factory=list)
     source_play_paths: List[str] = field(default_factory=list)
     source_search_paths: List[str] = field(default_factory=list)
-    source_use_proxy_m3u8: bool = True
+    source_use_proxy_m3u8: bool = False
     source_stream_quality: str = "main"
 
     # Quotas & Rate Limits
@@ -258,7 +258,7 @@ def load_config(project_root: Optional[Path] = None, env_file: Optional[Path] = 
         source_detail_paths=_env_csv("SOURCE_API_DETAIL_PATHS"),
         source_play_paths=_env_csv("SOURCE_API_PLAY_PATHS"),
         source_search_paths=_env_csv("SOURCE_API_SEARCH_PATHS"),
-        source_use_proxy_m3u8=_env_bool("SOURCE_USE_PROXY_M3U8", True),
+        source_use_proxy_m3u8=_env_bool("SOURCE_USE_PROXY_M3U8", False),
         source_stream_quality=_env_str("SOURCE_STREAM_QUALITY", "main") or "main",
         daily_max_gb=_env_float("DAILY_MAX_GB", 15.0),
         daily_max_files=_env_int("DAILY_MAX_FILES", 80),
