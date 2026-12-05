@@ -1,0 +1,577 @@
+"""端到端与核心规则测试（使用本地模拟 OpenList 与源站 HTTP 服务，不改动真实网盘）。"""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from unittest import mock
+from urllib.parse import parse_qs, unquote, urlparse
+
+import main as cli_main
+from drama_sync.config import load_config
+from drama_sync.history_logger import render_daily_history_markdown
+from drama_sync.lock import AlreadyRunningError, acquire_run_lock
+from drama_sync.logger import setup_logger
+from drama_sync.mailer import build_mail_subject, render_html_report
+from drama_sync.openlist_client import OpenListClient, RateLimitCircuitBreakerError
+from drama_sync.quota import QuotaLedger
+from drama_sync.source_api import SourceApiClient
+from drama_sync.sync_engine import SyncEngine
+from drama_sync.utils import (
+    drama_match_key,
+    format_episode_filename,
+    format_target_folder_name,
+    normalize_drama_title,
+    parse_episode_number,
+)
+
+
+class MockBackendState:
+    """模拟 OpenList 虚拟文件系统与短剧源站数据。"""
+
+    def __init__(self, expected_secret: str) -> None:
+        self.expected_secret = expected_secret
+        self.files: Dict[str, Dict[str, bytes]] = {
+            "/Teldrive[短剧]/霸总归来 [连载中]": {
+                "第001集.mp4": b"A" * 1024,
+                "第002集.mp4": b"B" * 1024,
+                "poster.jpg": b"EXISTJPG",
+            },
+            "/Teldrive[短剧]/重生之（都市）神医 [已完结]": {
+                "第001集.mp4": b"R" * 1024,
+            },
+            "/Person/duanju/霸总归来": {
+                "第003集.mp4": b"C" * 1024,
+            },
+            "/Person/duanju/老剧存货A": {
+                "第001集.mp4": b"D" * 2048,
+                "第002集.mp4": b"E" * 2048,
+                "poster.jpg": b"JPGDATA",
+            },
+            "/Person/duanju/仅老家有的剧": {
+                "第001集.mp4": b"F" * 1024,
+            },
+        }
+        self.put_calls: List[str] = []
+        self.remove_calls: List[str] = []
+        self.rename_calls: List[str] = []
+        self.cover_downloads: List[str] = []
+        self.d1_ended: bool = False
+        self.trigger_flood_on_put: bool = False
+        self.observed_user_agents: List[str] = []
+
+
+def start_mock_server(state: MockBackendState) -> ThreadingHTTPServer:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _send_json(self, code_http: int, obj: Any) -> None:
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code_http)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_HEAD(self) -> None:
+            ua = self.headers.get("User-Agent", "")
+            state.observed_user_agents.append(ua)
+            if ua != f"HGClient/{state.expected_secret}":
+                self.send_response(403)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", "1024")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            if parsed.path.startswith("/api/") or parsed.path.startswith("/proxy/"):
+                ua = self.headers.get("User-Agent", "")
+                state.observed_user_agents.append(ua)
+                if ua != f"HGClient/{state.expected_secret}":
+                    self._send_json(403, {"code": 403, "message": "forbidden"})
+                    return
+
+            if parsed.path == "/api/health":
+                self._send_json(200, {"code": 0, "ok": True})
+                return
+
+            if parsed.path == "/api/dramas":
+                qs = parse_qs(parsed.query)
+                page = int((qs.get("page") or ["1"])[0])
+                if page > 1:
+                    self._send_json(200, {"code": 0, "data": {"list": [], "total": 4, "has_more": False}})
+                    return
+                dramas = [
+                    {
+                        "id": "d1",
+                        "title": "霸总归来 [已完结]" if state.d1_ended else "霸总归来 [连载中]",
+                        "is_ended": state.d1_ended,
+                        "total_episodes": 4,
+                        "cover": "/proxy/cover/d1.jpg",
+                        "rating": "9.1",
+                        "tags": ["都市", "逆袭"],
+                        "updated_at": "2026-12-05 22:00:00",
+                        "description": "霸总回归都市逆袭。",
+                    },
+                    {
+                        "id": "d5",
+                        "title": "重生之(都市)神医",
+                        "is_ended": True,
+                        "total_episodes": 1,
+                    },
+                    {
+                        "id": "d4",
+                        "title": "全新短剧B",
+                        "is_ended": False,
+                        "total_episodes": 2,
+                        "cover": "/proxy/cover/d4.jpg",
+                        "rating": "8.6",
+                        "tags": "甜宠,都市",
+                        "updated_at": "2026-12-05 21:00:00",
+                        "description": "全新短剧简介",
+                    },
+                ]
+                self._send_json(200, {"code": 0, "data": {"list": dramas, "total": len(dramas), "has_more": False}})
+                return
+
+            if parsed.path == "/api/search":
+                qs = parse_qs(parsed.query)
+                kw = (qs.get("keyword") or qs.get("q") or [""])[0]
+                if "老剧存货A" in kw:
+                    self._send_json(
+                        200,
+                        {
+                            "code": 0,
+                            "data": {
+                                "list": [
+                                    {
+                                        "id": "d2",
+                                        "title": "老剧存货A",
+                                        "is_ended": True,
+                                        "total_episodes": 2,
+                                        "cover": "/proxy/cover/d2.jpg",
+                                        "rating": "8.8",
+                                        "tags": ["古装", "悬疑"],
+                                        "updated_at": "2026-11-01 10:00:00",
+                                        "description": "通过反查接口补全的老剧简介。",
+                                    }
+                                ]
+                            },
+                        },
+                    )
+                    return
+                self._send_json(200, {"code": 0, "data": {"list": []}})
+                return
+
+            if parsed.path == "/api/drama/detail":
+                qs = parse_qs(parsed.query)
+                did = (qs.get("id") or qs.get("drama_id") or [""])[0]
+                if did == "d1":
+                    self._send_json(
+                        200,
+                        {
+                            "code": 0,
+                            "data": {
+                                "id": "d1",
+                                "title": "霸总归来 [已完结]" if state.d1_ended else "霸总归来 [连载中]",
+                                "is_ended": state.d1_ended,
+                                "cover": "/proxy/cover/d1.jpg",
+                                "rating": "9.1",
+                                "tags": ["都市", "逆袭"],
+                                "updated_at": "2026-12-05 22:00:00",
+                                "description": "霸总回归都市逆袭。",
+                                "episodes": [
+                                    {"episode": 1, "url": "/proxy/video/d1/1.mp4", "size": 1024},
+                                    {"episode": 2, "url": "/proxy/video/d1/2.mp4", "size": 1024},
+                                    {"episode": 3, "url": "/proxy/video/d1/3.mp4", "size": 1024},
+                                    {"episode": 4, "url": "/proxy/video/d1/4.mp4", "size": 1024},
+                                ],
+                            },
+                        },
+                    )
+                    return
+                if did == "d2":
+                    self._send_json(
+                        200,
+                        {
+                            "code": 0,
+                            "data": {
+                                "id": "d2",
+                                "title": "老剧存货A",
+                                "is_ended": True,
+                                "total_episodes": 2,
+                                "cover": "/proxy/cover/d2.jpg",
+                                "rating": "8.8",
+                                "tags": ["古装", "悬疑"],
+                                "updated_at": "2026-11-01 10:00:00",
+                                "description": "通过反查接口补全的老剧简介。",
+                                "episodes": [
+                                    {"episode": 1, "url": "/proxy/video/d2/1.mp4", "size": 2048},
+                                    {"episode": 2, "url": "/proxy/video/d2/2.mp4", "size": 2048},
+                                ],
+                            },
+                        },
+                    )
+                    return
+                if did == "d4":
+                    self._send_json(
+                        200,
+                        {
+                            "code": 0,
+                            "data": {
+                                "id": "d4",
+                                "title": "全新短剧B",
+                                "is_ended": False,
+                                "cover": "/proxy/cover/d4.jpg",
+                                "rating": "8.6",
+                                "tags": "甜宠,都市",
+                                "updated_at": "2026-12-05 21:00:00",
+                                "description": "全新短剧简介",
+                                "episodes": [
+                                    {"episode": 1, "url": "/proxy/video/d4/1.mp4", "size": 1024},
+                                    {"episode": 2, "url": "/proxy/video/d4/2.mp4", "size": 1024},
+                                ],
+                            },
+                        },
+                    )
+                    return
+                self._send_json(200, {"code": 0, "data": {"id": did, "episodes": []}})
+                return
+
+            if parsed.path.startswith("/proxy/video/"):
+                payload = b"MP4VIDEO" * 128
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+
+            if parsed.path.startswith("/proxy/cover/"):
+                state.cover_downloads.append(parsed.path)
+                payload = b"FAKEJPEG"
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+
+            if parsed.path.startswith("/d/"):
+                remote_path = unquote(parsed.path[2:])
+                parent = str(Path(remote_path).parent)
+                name = Path(remote_path).name
+                blob = state.files.get(parent, {}).get(name)
+                if blob is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(blob)))
+                self.end_headers()
+                self.wfile.write(blob)
+                return
+
+            self._send_json(404, {"code": 404, "message": "not found"})
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length) if length > 0 else b"{}"
+            req = json.loads(body.decode("utf-8"))
+
+            if self.path == "/api/auth/login":
+                self._send_json(200, {"code": 200, "message": "success", "data": {"token": "mock_jwt_token"}})
+                return
+
+            if self.headers.get("Authorization") != "mock_jwt_token":
+                self._send_json(401, {"code": 401, "message": "unauthorized"})
+                return
+
+            if self.path == "/api/fs/list":
+                target = req.get("path", "").rstrip("/") or "/"
+                if target in ("/Teldrive[短剧]", "/Person/duanju"):
+                    prefix = target + "/"
+                    children: List[Dict[str, Any]] = []
+                    seen = set()
+                    for folder_path in state.files:
+                        if folder_path.startswith(prefix):
+                            sub = folder_path[len(prefix):].split("/", 1)[0]
+                            if sub and sub not in seen:
+                                seen.add(sub)
+                                children.append({"name": sub, "is_dir": True, "size": 0})
+                    self._send_json(200, {"code": 200, "message": "success", "data": {"content": children, "total": len(children)}})
+                    return
+
+                folder_files = state.files.get(target)
+                if folder_files is None:
+                    self._send_json(200, {"code": 200, "message": "success", "data": {"content": [], "total": 0}})
+                    return
+                items = [{"name": n, "is_dir": False, "size": len(b)} for n, b in folder_files.items()]
+                self._send_json(200, {"code": 200, "message": "success", "data": {"content": items, "total": len(items)}})
+                return
+
+            if self.path == "/api/fs/get":
+                p = req.get("path", "")
+                if p in state.files:
+                    self._send_json(200, {"code": 200, "message": "success", "data": {"name": Path(p).name, "is_dir": True, "size": 0}})
+                    return
+                parent = str(Path(p).parent)
+                name = Path(p).name
+                blob = state.files.get(parent, {}).get(name)
+                if blob is None:
+                    self._send_json(200, {"code": 404, "message": "object not found"})
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "code": 200,
+                        "message": "success",
+                        "data": {"name": name, "is_dir": False, "size": len(blob), "raw_url": f"/d{p}"},
+                    },
+                )
+                return
+
+            if self.path == "/api/fs/mkdir":
+                p = req.get("path", "").rstrip("/")
+                state.files.setdefault(p, {})
+                self._send_json(200, {"code": 200, "message": "success"})
+                return
+
+            if self.path == "/api/fs/rename":
+                old_p = req.get("path", "").rstrip("/")
+                new_name = req.get("name", "")
+                parent = str(Path(old_p).parent)
+                new_p = f"{parent.rstrip('/')}/{new_name}"
+                state.rename_calls.append(f"{old_p} -> {new_p}")
+                if old_p in state.files:
+                    state.files[new_p] = state.files.pop(old_p)
+                self._send_json(200, {"code": 200, "message": "success"})
+                return
+
+            if self.path == "/api/fs/remove":
+                parent = req.get("dir", "").rstrip("/")
+                names = req.get("names") or []
+                for name in names:
+                    state.remove_calls.append(f"{parent}/{name}")
+                    if parent in state.files and name in state.files[parent]:
+                        state.files[parent].pop(name, None)
+                    else:
+                        full = f"{parent}/{name}"
+                        if full in state.files and not state.files[full]:
+                            state.files.pop(full, None)
+                self._send_json(200, {"code": 200, "message": "success"})
+                return
+
+            self._send_json(404, {"code": 404, "message": "unknown endpoint"})
+
+        def do_PUT(self) -> None:
+            if self.path != "/api/fs/put":
+                self._send_json(404, {"code": 404, "message": "unknown"})
+                return
+            if state.trigger_flood_on_put:
+                self._send_json(429, {"code": 429, "message": "FLOOD_WAIT_300"})
+                return
+            file_path = unquote(self.headers.get("File-Path") or "")
+            length = int(self.headers.get("Content-Length") or 0)
+            payload = self.rfile.read(length)
+            parent = str(Path(file_path).parent)
+            name = Path(file_path).name
+            state.files.setdefault(parent, {})[name] = payload
+            state.put_calls.append(file_path)
+            self._send_json(200, {"code": 200, "message": "success"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server
+
+
+class DramaSyncE2ETests(unittest.TestCase):
+    def test_title_and_episode_normalization(self) -> None:
+        self.assertEqual(normalize_drama_title("霸总归来 [连载中]"), ("霸总归来", False))
+        self.assertEqual(normalize_drama_title("老剧存货A 【已完结】 "), ("老剧存货A", True))
+        self.assertEqual(
+            drama_match_key("重生之（都市）神医 [已完结]"),
+            drama_match_key("重生之(都市)神医"),
+        )
+        self.assertEqual(format_target_folder_name("测试剧", False), "测试剧 [连载中]")
+        self.assertEqual(format_target_folder_name("测试剧", True), "测试剧 [已完结]")
+        self.assertEqual(format_target_folder_name("测试剧", None, default_ended=True), "测试剧 [已完结]")
+        self.assertEqual(format_episode_filename(1), "第001集.mp4")
+        self.assertEqual(format_episode_filename(99), "第099集.mp4")
+        self.assertEqual(format_episode_filename(100), "第100集.mp4")
+        self.assertEqual(parse_episode_number("第003集.mp4"), 3)
+        self.assertEqual(parse_episode_number("EP12.mp4"), 12)
+
+    def test_dry_run_and_real_sync_and_circuit_breaker(self) -> None:
+        secret = "unit_test_secret_token_999"
+        state = MockBackendState(secret)
+        server = start_mock_server(state)
+        base_url = f"http://127.0.0.1:{server.server_port}"
+
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                env_file = root / ".env"
+                env_file.write_text(
+                    "\n".join(
+                        [
+                            f"OPENLIST_BASE_URL={base_url}",
+                            "OPENLIST_USERNAME=tester",
+                            "OPENLIST_PASSWORD=test_pass_hidden",
+                            "OPENLIST_TARGET_DIR=/Teldrive[短剧]",
+                            "OPENLIST_LEGACY_DIR=/Person/duanju",
+                            f"SOURCE_API_BASE={base_url}",
+                            f"SOURCE_APP_SECRET={secret}",
+                            "DAILY_MAX_GB=15",
+                            "DAILY_MAX_FILES=80",
+                            "DAILY_NEW_DRAMAS_MAX=10",
+                            "UPLOAD_DELAY_MIN=0",
+                            "UPLOAD_DELAY_MAX=0",
+                            "DOWNLOAD_DELAY_MIN=0",
+                            "DOWNLOAD_DELAY_MAX=0",
+                            "MAIL_ENABLED=false",
+                            "GIT_AUTO_PUSH=false",
+                            f"STATE_DIR={root / 'state'}",
+                            f"CACHE_DIR={root / 'tmp_downloads'}",
+                            f"LOG_DIR={root / 'logs'}",
+                            f"RUN_DIR={root / 'run'}",
+                            f"HISTORY_DIR={root / 'history'}",
+                        ]
+                    ),
+                    encoding="utf-8",
+                )
+
+                # 1. 通过 CLI 执行 --dry-run，确认无写盘、无删除、无正式归档日志
+                rc = cli_main.main(["--dry-run", "--test-mail", "--env-file", str(env_file)])
+                self.assertEqual(rc, 0)
+                self.assertEqual(state.put_calls, [])
+                self.assertEqual(state.remove_calls, [])
+                self.assertFalse(list((root / "history").glob("*.md")))
+                self.assertTrue(list((root / "logs").glob("mail_preview_*.html")))
+
+                # 验证源站请求全部携带 HGClient/<secret>
+                self.assertTrue(len(state.observed_user_agents) > 0)
+                self.assertTrue(all(ua == f"HGClient/{secret}" for ua in state.observed_user_agents))
+
+                # 2. 执行完整三层真实同步（模拟本地）
+                cfg = load_config(project_root=root, env_file=env_file)
+                cfg.ensure_local_dirs()
+                logger = setup_logger(cfg.log_dir, "2026-12-05", secrets=cfg.secret_values())
+                openlist = OpenListClient(cfg, logger)
+                source = SourceApiClient(cfg, logger)
+                quota = QuotaLedger(cfg, date_key="2026-12-05")
+                engine = SyncEngine(cfg, openlist, source, quota, logger)
+
+                result = engine.execute(dry_run=False)
+                self.assertEqual(result.status, "completed")
+                # Tier 1: 霸总归来合拢第3集 + 追更第4集，且已存在 poster.jpg 不重复下载
+                self.assertIn("霸总归来", result.updated_dramas)
+                self.assertEqual(result.updated_dramas["霸总归来"]["migrated_episodes"], [3])
+                self.assertEqual(result.updated_dramas["霸总归来"]["new_episodes"], [4])
+                self.assertNotIn("/proxy/cover/d1.jpg", state.cover_downloads)
+                bzg_readme = state.files["/Teldrive[短剧]/霸总归来 [连载中]"]["README.md"].decode("utf-8")
+                self.assertIn("![封面](./poster.jpg)", bzg_readme)
+                self.assertIn("9.1", bzg_readme)
+                self.assertIn("都市、逆袭", bzg_readme)
+                self.assertIn("霸总回归都市逆袭。", bzg_readme)
+
+                # Tier 2: 老剧存货A（反查补全）与 仅老家有的剧（下架默认 [已完结]）全部迁移
+                self.assertIn("老剧存货A", result.legacy_migrated)
+                self.assertIn("仅老家有的剧", result.legacy_migrated)
+                self.assertIn("/Teldrive[短剧]/老剧存货A [已完结]", state.files)
+                self.assertIn("/Teldrive[短剧]/仅老家有的剧 [已完结]", state.files)
+                old_a_readme = state.files["/Teldrive[短剧]/老剧存货A [已完结]"]["README.md"].decode("utf-8")
+                self.assertIn("通过反查接口补全的老剧简介。", old_a_readme)
+                self.assertIn("8.8", old_a_readme)
+
+                # Tier 3: 仅下载未收录的 全新短剧B（绝不重复下载全角/半角差异的 重生之(都市)神医 及已有剧）
+                self.assertEqual(list(result.new_dramas.keys()), ["全新短剧B"])
+                self.assertEqual(sorted(result.new_dramas["全新短剧B"]["episodes"]), [1, 2])
+                self.assertIn("/proxy/cover/d4.jpg", state.cover_downloads)
+                new_b_files = state.files["/Teldrive[短剧]/全新短剧B [连载中]"]
+                self.assertIn("poster.jpg", new_b_files)
+                self.assertIn("README.md", new_b_files)
+                self.assertIn("第001集.mp4", new_b_files)
+                self.assertIn("第002集.mp4", new_b_files)
+
+                # OneDrive 存量已清空
+                self.assertEqual(result.legacy_videos_after, 0)
+                # 本地临时目录不留残余文件
+                self.assertEqual(list(cfg.cache_dir.iterdir()), [])
+
+                # 2.5 验证源站由连载中变为已完结时，自动重命名文件夹为 [已完结] 并刷新 README.md
+                state.d1_ended = True
+                quota_rename = QuotaLedger(cfg, date_key="2026-12-08")
+                res_rename = SyncEngine(cfg, openlist, source, quota_rename, logger).execute(dry_run=False)
+                self.assertEqual(res_rename.status, "completed")
+                self.assertIn(
+                    "/Teldrive[短剧]/霸总归来 [连载中] -> /Teldrive[短剧]/霸总归来 [已完结]",
+                    state.rename_calls,
+                )
+                self.assertIn("/Teldrive[短剧]/霸总归来 [已完结]", state.files)
+                self.assertNotIn("/Teldrive[短剧]/霸总归来 [连载中]", state.files)
+                bzg_ended_readme = state.files["/Teldrive[短剧]/霸总归来 [已完结]"]["README.md"].decode("utf-8")
+                self.assertIn("已完结", bzg_ended_readme)
+
+                # 3. 校验日志与 HTML 战报脱敏（绝无 secret / password）
+                md = render_daily_history_markdown(cfg, quota, result)
+                html_out = render_html_report(cfg, result)
+                subj = build_mail_subject(result)
+                self.assertTrue(subj.startswith("[短剧同步日报] 2026-12-05 完成｜写入"))
+                for forbidden in (secret, "test_pass_hidden"):
+                    self.assertNotIn(forbidden, md)
+                    self.assertNotIn(forbidden, html_out)
+
+                # 4. 校验文件锁防重入
+                with acquire_run_lock(cfg.lock_file_path):
+                    with self.assertRaises(AlreadyRunningError):
+                        with acquire_run_lock(cfg.lock_file_path):
+                            pass
+
+                # 5. 校验 429 / FLOOD_WAIT 熔断机制
+                state.trigger_flood_on_put = True
+                state.files["/Person/duanju/熔断测试剧"] = {"第001集.mp4": b"Z" * 1024}
+                quota2 = QuotaLedger(cfg, date_key="2026-12-06")
+                engine2 = SyncEngine(cfg, OpenListClient(cfg, logger), source, quota2, logger)
+                res_cb = engine2.execute(dry_run=False)
+                self.assertEqual(res_cb.status, "circuit_broken")
+                self.assertTrue(res_cb.is_alert)
+                self.assertTrue(build_mail_subject(res_cb).startswith("[短剧同步告警] 2026-12-06 异常/熔断"))
+
+                # 6. 校验达到每日文件数红线时安全收工，不触发第三优先级
+                state.trigger_flood_on_put = False
+                state.files["/Person/duanju/限额测试剧"] = {
+                    "第001集.mp4": b"X" * 512,
+                    "第002集.mp4": b"Y" * 512,
+                }
+                env_file_cap = root / ".env.cap"
+                env_file_cap.write_text(
+                    env_file.read_text(encoding="utf-8").replace("DAILY_MAX_FILES=80", "DAILY_MAX_FILES=2"),
+                    encoding="utf-8",
+                )
+                with mock.patch.dict(os.environ, {"DAILY_MAX_FILES": "2"}):
+                    cfg_cap = load_config(project_root=root, env_file=env_file_cap)
+                    quota3 = QuotaLedger(cfg_cap, date_key="2026-12-07")
+                    engine3 = SyncEngine(cfg_cap, OpenListClient(cfg_cap, logger), source, quota3, logger)
+                    res_cap = engine3.execute(dry_run=False)
+                self.assertEqual(res_cap.status, "quota_reached")
+                self.assertEqual(res_cap.day_written_files, 2)
+                self.assertEqual(res_cap.new_dramas, {})
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,0 +1,146 @@
+name: 每日短剧双盘同步与追更
+
+on:
+  schedule:
+    # 每日北京时间 03:00 触发（UTC 19:00）
+    - cron: "0 19 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "执行模式"
+        required: true
+        default: "sync"
+        type: choice
+        options:
+          - sync
+          - dry-run
+          - test-mail
+          - status
+      force:
+        description: "是否忽略同日已完成提示强行续跑（仍受当日配额红线保护）"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  trigger-vps-sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: 校验必要 GitHub Secrets 配置
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_PROJECT_DIR: ${{ secrets.VPS_PROJECT_DIR }}
+        run: |
+          for var in VPS_HOST VPS_USER VPS_SSH_KEY VPS_PROJECT_DIR; do
+            if [ -z "${!var}" ]; then
+              echo "缺少 GitHub Secret: $var，请在仓库 Settings -> Secrets and variables -> Actions 中配置。"
+              exit 1
+            fi
+          done
+
+      - name: 初始化 SSH 私钥连接配置
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/vps_id_key
+          chmod 600 ~/.ssh/vps_id_key
+
+      - name: 通过 SSH 在 VPS 脱离会话触发任务
+        id: trigger
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PROJECT_DIR: ${{ secrets.VPS_PROJECT_DIR }}
+          MODE: ${{ inputs.mode || 'sync' }}
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          PORT="${VPS_PORT:-22}"
+          SSH_OPTS="-i ~/.ssh/vps_id_key -p ${PORT} -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=3"
+
+          if [ "$MODE" = "dry-run" ]; then
+            ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "cd '${VPS_PROJECT_DIR}' && bash scripts/run_detached.sh dry-run"
+            exit 0
+          elif [ "$MODE" = "test-mail" ]; then
+            ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "cd '${VPS_PROJECT_DIR}' && bash scripts/run_detached.sh test-mail"
+            exit 0
+          elif [ "$MODE" = "status" ]; then
+            ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "cd '${VPS_PROJECT_DIR}' && bash scripts/run_detached.sh status"
+            exit 0
+          fi
+
+          EXTRA_ARG=""
+          if [ "$FORCE" = "true" ]; then
+            EXTRA_ARG="--force"
+          fi
+
+          set +e
+          ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "cd '${VPS_PROJECT_DIR}' && chmod +x scripts/run_detached.sh && bash scripts/run_detached.sh start ${EXTRA_ARG}"
+          RC=$?
+          set -e
+          if [ $RC -ne 0 ]; then
+            echo "::warning::触发阶段 SSH 连接发生抖动或中断 (exit=${RC})，将进入状态查询与容错重试阶段（若 VPS 任务已拉起，不会重复启动也不会中断运行）。"
+          fi
+
+      - name: 断线容错与状态轮询回执（仅 sync 模式）
+        if: ${{ (inputs.mode || 'sync') == 'sync' }}
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PROJECT_DIR: ${{ secrets.VPS_PROJECT_DIR }}
+        run: |
+          PORT="${VPS_PORT:-22}"
+          SSH_OPTS="-i ~/.ssh/vps_id_key -p ${PORT} -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=3"
+          MAX_POLLS=30
+          SSH_FAILS=0
+
+          for i in $(seq 1 $MAX_POLLS); do
+            sleep 30
+            set +e
+            OUT=$(ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "cd '${VPS_PROJECT_DIR}' && bash scripts/run_detached.sh status" 2>&1)
+            RC=$?
+            set -e
+
+            if [ $RC -ne 0 ]; then
+              SSH_FAILS=$((SSH_FAILS + 1))
+              echo "::warning::第 ${i} 次状态查询 SSH 断开 (${SSH_FAILS}/5)：${OUT}"
+              if [ $SSH_FAILS -ge 5 ]; then
+                echo "::warning::连续 SSH 查询失败，停止 GitHub 端等待。VPS 后台任务会独立运行到底，并在结束后自动发送战报邮件及推送每日归档日志。"
+                exit 0
+              fi
+              continue
+            fi
+
+            SSH_FAILS=0
+            echo "=== 第 ${i} 次状态检查 ==="
+            echo "$OUT"
+
+            if echo "$OUT" | grep -q "^STATE=running"; then
+              continue
+            elif echo "$OUT" | grep -qE "^STATE=(completed|quota_reached)"; then
+              echo "VPS 任务已安全收工。"
+              exit 0
+            elif echo "$OUT" | grep -qE "^STATE=(circuit_broken|error)"; then
+              echo "::error::VPS 任务触发熔断或异常中断，请检查战报邮件与 VPS 本地日志。"
+              exit 1
+            else
+              echo "当前状态: $(echo "$OUT" | head -n 1)"
+              exit 0
+            fi
+          done
+
+          echo "::notice::轮询达到 15 分钟窗口上限，VPS 后台任务仍在独立运行中，完成后会自动发邮件并推送 GitHub 归档日志。"
+
+      - name: 清理 Runner 临时私钥
+        if: always()
+        run: rm -f ~/.ssh/vps_id_key

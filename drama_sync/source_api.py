@@ -1,0 +1,695 @@
+"""短剧视频源接口客户端：严格注入 HGClient/${SOURCE_APP_SECRET}，支持 /api/* 自动探测与多字段兼容。"""
+
+from __future__ import annotations
+
+import json
+import logging
+import random
+import re
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urljoin
+
+import requests
+
+from .config import AppConfig
+from .utils import drama_match_key, normalize_drama_title, parse_episode_number
+
+DEFAULT_PROBE_PATHS = [
+    "/api/health",
+    "/api/status",
+    "/api/info",
+    "/api/config",
+    "/api/categories",
+    "/api/openapi.json",
+]
+
+DEFAULT_CATALOG_PATHS = [
+    "/api/dramas",
+    "/api/drama/list",
+    "/api/list",
+    "/api/videos",
+    "/api/video/list",
+    "/api/shortplay/list",
+    "/api/series/list",
+    "/api/updates",
+    "/api/latest",
+    "/api/hot",
+    "/api/recommend",
+    "/api/search",
+]
+
+DEFAULT_DETAIL_PATHS = [
+    "/api/drama/detail",
+    "/api/drama/info",
+    "/api/drama/episodes",
+    "/api/detail",
+    "/api/info",
+    "/api/episodes",
+    "/api/series/detail",
+    "/api/chapters",
+]
+
+DEFAULT_PLAY_PATHS = [
+    "/api/play",
+    "/api/video/url",
+    "/api/episode/url",
+    "/api/drama/play",
+    "/api/parse",
+]
+
+DEFAULT_SEARCH_PATHS = [
+    "/api/search",
+    "/api/drama/search",
+    "/api/dramas/search",
+    "/api/dramas",
+    "/api/drama/list",
+    "/api/list",
+]
+
+_ENDED_VALUES = {"1", "true", "ended", "finished", "completed", "complete", "已完结", "完结", "全集"}
+_ONGOING_VALUES = {"0", "false", "ongoing", "serial", "updating", "连载中", "更新中", "连载"}
+
+
+class SourceApiError(RuntimeError):
+    """短剧源站接口异常。"""
+
+
+class SourceRateLimitError(SourceApiError):
+    """源站触发限流（420 / 429）。"""
+
+
+@dataclass
+class SourceEpisode:
+    """源站单集数据模型。"""
+
+    episode_num: int
+    episode_id: str = ""
+    title: str = ""
+    video_url: str = ""
+    size_bytes: int = 0
+    raw: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class SourceDrama:
+    """源站短剧数据模型。"""
+
+    drama_id: str
+    raw_title: str
+    canonical_title: str
+    match_key: str = ""
+    is_ended: Optional[bool] = None
+    total_episodes: int = 0
+    cover_url: str = ""
+    description: str = ""
+    rating: str = ""
+    tags: List[str] = field(default_factory=list)
+    updated_at: str = ""
+    episodes: List[SourceEpisode] = field(default_factory=list)
+    raw: Dict[str, Any] = field(default_factory=dict)
+
+
+def _extract_list_and_total(payload: Any) -> Tuple[List[Dict[str, Any]], int, bool]:
+    """从多样化的 JSON 返回包中提取列表数据、总数与是否还有下一页。"""
+    if isinstance(payload, list):
+        items = [x for x in payload if isinstance(x, dict)]
+        return items, len(items), False
+
+    if not isinstance(payload, dict):
+        return [], 0, False
+
+    container: Any = payload.get("data") if "data" in payload else payload
+    if isinstance(container, list):
+        items = [x for x in container if isinstance(x, dict)]
+        total = int(payload.get("total") or len(items))
+        return items, total, bool(payload.get("has_more", False))
+
+    if isinstance(container, dict):
+        for key in ("list", "items", "dramas", "rows", "records", "results", "videos", "series", "books", "episodes", "chapters"):
+            val = container.get(key)
+            if isinstance(val, list):
+                items = [x for x in val if isinstance(x, dict)]
+                total = int(container.get("total") or container.get("count") or payload.get("total") or len(items))
+                has_more = bool(container.get("has_more", False))
+                return items, total, has_more
+    return [], 0, False
+
+
+def _first_str(data: Dict[str, Any], keys: Tuple[str, ...]) -> str:
+    for k in keys:
+        val = data.get(k)
+        if val is not None and str(val).strip() != "":
+            return str(val).strip()
+    return ""
+
+
+def _first_int(data: Dict[str, Any], keys: Tuple[str, ...], default: int = 0) -> int:
+    for k in keys:
+        val = data.get(k)
+        if val is not None and str(val).strip() != "":
+            try:
+                return int(float(str(val).strip()))
+            except ValueError:
+                continue
+    return default
+
+
+def _parse_ended_flag(data: Dict[str, Any]) -> Optional[bool]:
+    for key in ("is_ended", "ended", "is_finished", "finished", "completed", "is_complete"):
+        if key in data and data[key] is not None:
+            val = data[key]
+            if isinstance(val, bool):
+                return val
+            s = str(val).strip().lower()
+            if s in _ENDED_VALUES:
+                return True
+            if s in _ONGOING_VALUES:
+                return False
+
+    for key in ("status_text", "serial_status", "status", "tag", "state"):
+        val = data.get(key)
+        if val is not None:
+            s = str(val).strip().lower()
+            if s in _ENDED_VALUES or "完结" in s or "全集" in s:
+                return True
+            if s in _ONGOING_VALUES or "连载" in s or "更新" in s:
+                return False
+    return None
+
+
+class SourceApiClient:
+    """短剧视频源 API 客户端。"""
+
+    def __init__(self, config: AppConfig, logger: logging.Logger) -> None:
+        self.config = config
+        self.logger = logger
+        self.base_url = config.source_api_base.rstrip("/")
+        self.user_agent = f"HGClient/{config.source_app_secret}"
+        self.session = requests.Session()
+        self.session.headers.update(
+            {
+                "User-Agent": self.user_agent,
+                "Accept": "application/json, */*",
+            }
+        )
+        self.profile: Dict[str, Any] = self._load_profile()
+
+    def _load_profile(self) -> Dict[str, Any]:
+        if self.config.api_profile_path.is_file():
+            try:
+                return json.loads(self.config.api_profile_path.read_text(encoding="utf-8"))
+            except Exception:
+                return {}
+        return {}
+
+    def _save_profile(self) -> None:
+        try:
+            self.config.api_profile_path.parent.mkdir(parents=True, exist_ok=True)
+            self.config.api_profile_path.write_text(
+                json.dumps(self.profile, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+    def resolve_url(self, raw_url: str) -> str:
+        """将相对路径（如 /proxy/... 或 /api/...）解析为完整 URL。"""
+        url = (raw_url or "").strip()
+        if not url:
+            return ""
+        if url.startswith("http://") or url.startswith("https://"):
+            return url
+        return urljoin(f"{self.base_url}/", url.lstrip("/"))
+
+    def _get_json(self, path_or_url: str, params: Optional[Dict[str, Any]] = None) -> Tuple[int, Any, Dict[str, str]]:
+        url = self.resolve_url(path_or_url)
+        try:
+            resp = self.session.get(
+                url,
+                params=params,
+                headers={"User-Agent": self.user_agent},
+                timeout=self.config.source_api_timeout,
+            )
+        except requests.RequestException as exc:
+            raise SourceApiError(f"请求源站接口 {path_or_url} 失败: {exc}") from exc
+
+        if resp.status_code in (420, 429):
+            raise SourceRateLimitError(f"源站接口 {path_or_url} 触发限流 HTTP {resp.status_code}")
+
+        try:
+            data = resp.json()
+        except ValueError:
+            data = None
+        return resp.status_code, data, dict(resp.headers)
+
+    def probe_endpoints(self) -> Dict[str, Any]:
+        """探测 /api/* 路径及响应字段结构（自动兼容不同后端路由）。"""
+        catalog_candidates = (
+            self.config.source_catalog_paths
+            or ([self.profile["catalog_path"]] if self.profile.get("catalog_path") else [])
+            + [p for p in DEFAULT_CATALOG_PATHS if p != self.profile.get("catalog_path")]
+        )
+        detail_candidates = (
+            self.config.source_detail_paths
+            or ([self.profile["detail_path"]] if self.profile.get("detail_path") else [])
+            + [p for p in DEFAULT_DETAIL_PATHS if p != self.profile.get("detail_path")]
+        )
+
+        report: Dict[str, Any] = {
+            "base_url": self.base_url,
+            "user_agent_header": "HGClient/***",
+            "probe_hits": [],
+            "catalog_path": None,
+            "catalog_sample_keys": [],
+            "detail_path": None,
+            "detail_sample_keys": [],
+        }
+
+        for path in DEFAULT_PROBE_PATHS:
+            try:
+                status, data, _ = self._get_json(path)
+                if status == 200 and data is not None:
+                    keys = list(data.keys()) if isinstance(data, dict) else ["<list>"]
+                    report["probe_hits"].append({"path": path, "status": status, "keys": keys[:10]})
+            except SourceApiError:
+                continue
+
+        sample_drama_id = ""
+        for path in catalog_candidates:
+            for params in ({"page": 1, "limit": 20}, {"page": 1, "page_size": 20}, None):
+                try:
+                    status, data, _ = self._get_json(path, params=params)
+                except SourceRateLimitError:
+                    raise
+                except SourceApiError:
+                    continue
+                if status != 200 or data is None:
+                    continue
+                items, _, _ = _extract_list_and_total(data)
+                if items:
+                    report["catalog_path"] = path
+                    report["catalog_sample_keys"] = sorted(items[0].keys())
+                    self.profile["catalog_path"] = path
+                    self.profile["catalog_params_style"] = list(params.keys()) if params else []
+                    sample_drama_id = _first_str(
+                        items[0], ("id", "drama_id", "book_id", "series_id", "vid", "shortplay_id", "code")
+                    )
+                    break
+            if report["catalog_path"]:
+                break
+
+        if sample_drama_id:
+            for path in detail_candidates:
+                for param_key in ("id", "drama_id", "book_id", "series_id"):
+                    try:
+                        status, data, _ = self._get_json(path, params={param_key: sample_drama_id})
+                    except SourceRateLimitError:
+                        raise
+                    except SourceApiError:
+                        continue
+                    if status == 200 and isinstance(data, dict):
+                        eps, _, _ = _extract_list_and_total(data)
+                        inner = data.get("data") if isinstance(data.get("data"), dict) else data
+                        if eps or (isinstance(inner, dict) and any(k in inner for k in ("episodes", "chapters", "title", "name"))):
+                            report["detail_path"] = path
+                            report["detail_param_key"] = param_key
+                            report["detail_sample_keys"] = sorted(inner.keys()) if isinstance(inner, dict) else []
+                            self.profile["detail_path"] = path
+                            self.profile["detail_param_key"] = param_key
+                            break
+                if report["detail_path"]:
+                    break
+
+        if report["catalog_path"] or report["detail_path"]:
+            self._save_profile()
+        return report
+
+    def _normalize_episode(self, item: Dict[str, Any], fallback_index: int) -> Optional[SourceEpisode]:
+        ep_num = _first_int(item, ("episode", "ep", "episode_num", "index", "sort", "num", "chapter_num", "seq"), 0)
+        ep_title = _first_str(item, ("title", "name", "episode_title", "chapter_name"))
+        if ep_num <= 0 and ep_title:
+            parsed = parse_episode_number(ep_title)
+            if parsed:
+                ep_num = parsed
+        if ep_num <= 0:
+            ep_num = fallback_index
+
+        raw_url = _first_str(
+            item,
+            ("video_url", "play_url", "proxy_url", "url", "mp4_url", "download_url", "src", "stream_url"),
+        )
+        resolved = self.resolve_url(raw_url) if raw_url else ""
+        ep_id = _first_str(item, ("id", "episode_id", "video_id", "chapter_id", "vid"))
+        size_bytes = _first_int(item, ("size", "size_bytes", "file_size"), 0)
+        return SourceEpisode(
+            episode_num=ep_num,
+            episode_id=ep_id,
+            title=ep_title,
+            video_url=resolved,
+            size_bytes=size_bytes,
+            raw=item,
+        )
+
+    def _normalize_drama(self, item: Dict[str, Any]) -> Optional[SourceDrama]:
+        raw_title = _first_str(item, ("title", "name", "drama_name", "book_name", "series_name"))
+        if not raw_title:
+            return None
+        canonical_title, title_ended = normalize_drama_title(raw_title)
+        match_key = drama_match_key(raw_title)
+        api_ended = _parse_ended_flag(item)
+        is_ended = api_ended if api_ended is not None else title_ended
+
+        drama_id = _first_str(item, ("id", "drama_id", "book_id", "series_id", "vid", "shortplay_id", "code"))
+        cover = _first_str(item, ("cover", "poster", "cover_url", "poster_url", "thumb", "img", "image"))
+        cover_url = self.resolve_url(cover) if cover else ""
+        desc = _first_str(item, ("description", "intro", "summary", "desc", "synopsis", "plot"))
+        rating = _first_str(item, ("score", "rating", "rate", "douban_score", "star", "grade"))
+        updated_at = _first_str(item, ("updated_at", "update_time", "last_update", "mtime", "modified"))
+
+        tags: List[str] = []
+        for tag_key in ("tags", "tag_list", "categories", "category", "genre", "type_name", "label"):
+            val = item.get(tag_key)
+            if isinstance(val, list):
+                for entry in val:
+                    if isinstance(entry, dict):
+                        name = _first_str(entry, ("name", "title", "label"))
+                        if name and name not in tags:
+                            tags.append(name)
+                    elif str(entry).strip():
+                        s = str(entry).strip()
+                        if s not in tags:
+                            tags.append(s)
+            elif isinstance(val, str) and val.strip():
+                for part in re.split(r"[,，/|、\s]+", val.strip()):
+                    if part and part not in tags:
+                        tags.append(part)
+
+        total_eps = _first_int(
+            item,
+            ("total_episodes", "episode_count", "episodes_count", "chapters_count", "last_episode", "total"),
+            0,
+        )
+
+        episodes: List[SourceEpisode] = []
+        raw_eps = None
+        for key in ("episodes", "chapters", "play_list", "videos", "items", "list"):
+            if isinstance(item.get(key), list):
+                raw_eps = item[key]
+                break
+        if raw_eps:
+            for idx, ep_item in enumerate(raw_eps, start=1):
+                if isinstance(ep_item, dict):
+                    ep = self._normalize_episode(ep_item, idx)
+                    if ep:
+                        episodes.append(ep)
+            episodes.sort(key=lambda e: e.episode_num)
+            if total_eps <= 0 and episodes:
+                total_eps = max(e.episode_num for e in episodes)
+
+        return SourceDrama(
+            drama_id=drama_id,
+            raw_title=raw_title,
+            canonical_title=canonical_title,
+            match_key=match_key,
+            is_ended=is_ended,
+            total_episodes=total_eps,
+            cover_url=cover_url,
+            description=desc,
+            rating=rating,
+            tags=tags,
+            updated_at=updated_at,
+            episodes=episodes,
+            raw=item,
+        )
+
+    def fetch_catalog(self, max_pages: int = 20, page_size: int = 50) -> List[SourceDrama]:
+        """获取源站短剧目录（带自动路由回退与按标准化比对键去重）。"""
+        catalog_path = (
+            self.config.source_catalog_paths[0]
+            if self.config.source_catalog_paths
+            else self.profile.get("catalog_path")
+        )
+        if not catalog_path:
+            probe = self.probe_endpoints()
+            catalog_path = probe.get("catalog_path")
+        if not catalog_path:
+            raise SourceApiError(
+                "未能在 SOURCE_API_BASE 探测到可用的目录接口 (/api/*)，请在 .env 中配置 SOURCE_API_CATALOG_PATHS。"
+            )
+
+        dramas_by_key: Dict[str, SourceDrama] = {}
+        for page in range(1, max_pages + 1):
+            status, data, _ = self._get_json(catalog_path, params={"page": page, "limit": page_size, "page_size": page_size})
+            if status != 200 or data is None:
+                break
+            items, total, has_more = _extract_list_and_total(data)
+            if not items:
+                break
+            for item in items:
+                drama = self._normalize_drama(item)
+                if drama and drama.match_key not in dramas_by_key:
+                    dramas_by_key[drama.match_key] = drama
+            if not has_more and (len(items) < page_size or (total > 0 and page * page_size >= total)):
+                break
+        return list(dramas_by_key.values())
+
+    def search_drama(self, title: str) -> Optional[SourceDrama]:
+        """按标准剧名反查源站接口（用于补全老存货正式剧名、状态、封面与简介）。"""
+        cleaned_title, _ = normalize_drama_title(title)
+        target_key = drama_match_key(cleaned_title)
+        if not cleaned_title:
+            return None
+
+        search_candidates = (
+            self.config.source_search_paths
+            or ([self.profile["search_path"]] if self.profile.get("search_path") else [])
+            + [p for p in DEFAULT_SEARCH_PATHS if p != self.profile.get("search_path")]
+        )
+        for path in search_candidates:
+            for param_key in ("keyword", "q", "title", "name"):
+                try:
+                    status, data, _ = self._get_json(path, params={param_key: cleaned_title})
+                except SourceRateLimitError:
+                    raise
+                except SourceApiError:
+                    continue
+                if status != 200 or data is None:
+                    continue
+                items, _, _ = _extract_list_and_total(data)
+                if not items:
+                    continue
+                for item in items:
+                    parsed = self._normalize_drama(item)
+                    if parsed and parsed.match_key == target_key:
+                        self.profile["search_path"] = path
+                        self._save_profile()
+                        return self.fetch_drama_detail(parsed)
+        return None
+
+    def lookup_drama(
+        self,
+        title: str,
+        catalog_by_key: Optional[Dict[str, SourceDrama]] = None,
+    ) -> Optional[SourceDrama]:
+        """优先从已拉取目录匹配，未命中则主动反查源站搜索接口。"""
+        target_key = drama_match_key(title)
+        if catalog_by_key and target_key in catalog_by_key:
+            return self.fetch_drama_detail(catalog_by_key[target_key])
+        return self.search_drama(title)
+
+    def fetch_drama_detail(self, drama: SourceDrama) -> SourceDrama:
+        """获取短剧详情与完整分集列表。"""
+        if drama.episodes and all(ep.video_url for ep in drama.episodes):
+            return drama
+
+        detail_candidates = (
+            self.config.source_detail_paths
+            or ([self.profile["detail_path"]] if self.profile.get("detail_path") else [])
+            + [p for p in DEFAULT_DETAIL_PATHS if p != self.profile.get("detail_path")]
+        )
+        param_keys = (
+            [self.profile["detail_param_key"]]
+            if self.profile.get("detail_param_key")
+            else ["id", "drama_id", "book_id", "series_id"]
+        )
+
+        for path in detail_candidates:
+            attempts: List[Tuple[str, Optional[Dict[str, Any]]]] = []
+            if drama.drama_id:
+                for pkey in param_keys:
+                    attempts.append((path, {pkey: drama.drama_id}))
+                attempts.append((f"{path.rstrip('/')}/{drama.drama_id}", None))
+            else:
+                attempts.append((path, {"title": drama.canonical_title, "keyword": drama.canonical_title}))
+
+            for req_path, params in attempts:
+                try:
+                    status, data, _ = self._get_json(req_path, params=params)
+                except SourceRateLimitError:
+                    raise
+                except SourceApiError:
+                    continue
+                if status != 200 or data is None:
+                    continue
+
+                inner = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), dict) else data
+                if isinstance(inner, dict):
+                    parsed = self._normalize_drama({**drama.raw, **inner})
+                    if parsed and parsed.episodes:
+                        self.profile["detail_path"] = path
+                        if params:
+                            self.profile["detail_param_key"] = next(iter(params.keys()))
+                        self._save_profile()
+                        return parsed
+
+                eps, _, _ = _extract_list_and_total(data)
+                if eps:
+                    normalized_eps = []
+                    for idx, ep_item in enumerate(eps, start=1):
+                        ep = self._normalize_episode(ep_item, idx)
+                        if ep:
+                            normalized_eps.append(ep)
+                    normalized_eps.sort(key=lambda e: e.episode_num)
+                    drama.episodes = normalized_eps
+                    if normalized_eps and drama.total_episodes <= 0:
+                        drama.total_episodes = max(e.episode_num for e in normalized_eps)
+                    self.profile["detail_path"] = path
+                    self._save_profile()
+                    return drama
+
+        return drama
+
+    def resolve_episode_url(self, drama: SourceDrama, ep: SourceEpisode) -> str:
+        """若分集暂未直接包含视频地址，则尝试通过播放解析接口获取。"""
+        if ep.video_url:
+            return ep.video_url
+
+        play_candidates = (
+            self.config.source_play_paths
+            or ([self.profile["play_path"]] if self.profile.get("play_path") else [])
+            + [p for p in DEFAULT_PLAY_PATHS if p != self.profile.get("play_path")]
+        )
+        for path in play_candidates:
+            params: Dict[str, Any] = {"episode": ep.episode_num}
+            if drama.drama_id:
+                params["drama_id"] = drama.drama_id
+                params["id"] = drama.drama_id
+            if ep.episode_id:
+                params["episode_id"] = ep.episode_id
+                params["vid"] = ep.episode_id
+            try:
+                status, data, _ = self._get_json(path, params=params)
+            except SourceRateLimitError:
+                raise
+            except SourceApiError:
+                continue
+            if status != 200 or not isinstance(data, dict):
+                continue
+            inner = data.get("data") if isinstance(data.get("data"), dict) else data
+            if isinstance(inner, dict):
+                raw_url = _first_str(inner, ("video_url", "play_url", "proxy_url", "url", "mp4_url", "src"))
+                if raw_url:
+                    self.profile["play_path"] = path
+                    self._save_profile()
+                    return self.resolve_url(raw_url)
+        return ""
+
+    def head_content_length(self, url: str) -> int:
+        """尝试通过 HEAD 获取待下载文件大小，未知时返回 0。"""
+        resolved = self.resolve_url(url)
+        if not resolved:
+            return 0
+        try:
+            resp = self.session.head(
+                resolved,
+                headers={"User-Agent": self.user_agent},
+                allow_redirects=True,
+                timeout=self.config.source_api_timeout,
+            )
+            if resp.status_code in (420, 429):
+                raise SourceRateLimitError(f"HEAD 探测触发限流: HTTP {resp.status_code}")
+            cl = resp.headers.get("Content-Length")
+            return int(cl) if cl and cl.isdigit() else 0
+        except SourceRateLimitError:
+            raise
+        except Exception:
+            return 0
+
+    def download_to_file(
+        self,
+        url: str,
+        dest_path: Path,
+        max_allowed_bytes: Optional[int] = None,
+        expect_video: bool = True,
+    ) -> int:
+        """流式下载视频或封面到本地，严格携带 HGClient User-Agent 并校验响应类型与大小限制。"""
+        resolved = self.resolve_url(url)
+        if not resolved:
+            raise SourceApiError("下载地址为空。")
+
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        part_path = dest_path.with_name(dest_path.name + ".part")
+        if part_path.exists():
+            part_path.unlink()
+
+        written = 0
+        try:
+            with self.session.get(
+                resolved,
+                headers={"User-Agent": self.user_agent},
+                stream=True,
+                allow_redirects=True,
+                timeout=self.config.source_download_timeout,
+            ) as resp:
+                if resp.status_code in (420, 429):
+                    raise SourceRateLimitError(f"源站下载触发限流: HTTP {resp.status_code}")
+                resp.raise_for_status()
+
+                content_type = (resp.headers.get("Content-Type") or "").lower()
+                if expect_video and ("text/html" in content_type or "application/json" in content_type):
+                    snippet = resp.text[:200] if hasattr(resp, "text") else ""
+                    raise SourceApiError(f"视频地址返回非视频内容 ({content_type}): {snippet}")
+
+                cl_header = resp.headers.get("Content-Length")
+                if max_allowed_bytes is not None and cl_header and cl_header.isdigit():
+                    declared = int(cl_header)
+                    if declared > max_allowed_bytes:
+                        raise QuotaPrecheckExceededError(
+                            f"待下载文件大小 ({declared} 字节) 超出今日剩余可用配额 ({max_allowed_bytes} 字节)。"
+                        )
+
+                with open(part_path, "wb") as fp:
+                    for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                        if not chunk:
+                            continue
+                        written += len(chunk)
+                        if max_allowed_bytes is not None and written > max_allowed_bytes:
+                            raise QuotaPrecheckExceededError(
+                                f"下载流已达 {written} 字节，超出今日剩余可用配额 ({max_allowed_bytes} 字节)，已中止下载。"
+                            )
+                        fp.write(chunk)
+        except Exception:
+            if part_path.exists():
+                part_path.unlink()
+            raise
+
+        if written <= 0:
+            if part_path.exists():
+                part_path.unlink()
+            raise SourceApiError(f"从源站下载得到空文件: {resolved}")
+
+        part_path.replace(dest_path)
+        return written
+
+    def sleep_after_download(self) -> None:
+        """遵守源站接口保护：单集下载后随机停顿 2~5 秒。"""
+        delay = random.uniform(self.config.download_delay_min, self.config.download_delay_max)
+        if delay > 0:
+            time.sleep(delay)
+
+
+class QuotaPrecheckExceededError(SourceApiError):
+    """预判文件体积超出今日剩余配额。"""
