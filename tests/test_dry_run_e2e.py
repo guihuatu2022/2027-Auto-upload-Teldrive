@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -15,11 +17,11 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 import main as cli_main
 from drama_sync.config import load_config
-from drama_sync.history_logger import render_daily_history_markdown
+from drama_sync.history_logger import render_daily_history_markdown, write_and_push_history
 from drama_sync.lock import AlreadyRunningError, acquire_run_lock
 from drama_sync.logger import setup_logger
 from drama_sync.mailer import build_mail_subject, render_html_report
-from drama_sync.openlist_client import OpenListClient, RateLimitCircuitBreakerError
+from drama_sync.openlist_client import OpenListClient, OpenListEntry, RateLimitCircuitBreakerError
 from drama_sync.quota import QuotaLedger
 from drama_sync.source_api import SourceApiClient
 from drama_sync.sync_engine import RunExecutionResult, SyncEngine
@@ -28,7 +30,9 @@ from drama_sync.utils import (
     format_episode_filename,
     format_target_folder_name,
     normalize_drama_title,
+    now_cst,
     parse_episode_number,
+    today_str,
 )
 
 
@@ -66,6 +70,7 @@ class MockBackendState:
         self.cover_downloads: List[str] = []
         self.d1_ended: bool = False
         self.trigger_flood_on_put: bool = False
+        self.reject_put_if_exists: bool = False
         self.observed_user_agents: List[str] = []
 
 
@@ -425,6 +430,9 @@ def start_mock_server(state: MockBackendState) -> ThreadingHTTPServer:
             payload = self.rfile.read(length)
             parent = str(Path(file_path).parent)
             name = Path(file_path).name
+            if state.reject_put_if_exists and name in state.files.get(parent, {}):
+                self._send_json(500, {"code": 500, "message": "file already exists"})
+                return
             state.files.setdefault(parent, {})[name] = payload
             state.put_calls.append(file_path)
             self._send_json(200, {"code": 200, "message": "success"})
@@ -451,6 +459,11 @@ class DramaSyncE2ETests(unittest.TestCase):
         self.assertEqual(format_episode_filename(100), "第100集.mp4")
         self.assertEqual(parse_episode_number("第003集.mp4"), 3)
         self.assertEqual(parse_episode_number("EP12.mp4"), 12)
+        self.assertIsNone(parse_episode_number("花絮_2025.mp4"))
+        self.assertIsNone(parse_episode_number("clip_720.mp4"))
+        self.assertIsNone(parse_episode_number("video_1080.mp4"))
+        self.assertEqual(parse_episode_number("第2025集.mp4"), 2025)
+        self.assertEqual(parse_episode_number("003.mp4"), 3)
 
     def test_json_quoted_dotenv_loading(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -792,6 +805,310 @@ class DramaSyncE2ETests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_readme_overwrite_and_aux_size_check_and_tier1_gap(self) -> None:
+        secret = "overwrite_test_secret"
+        state = MockBackendState(secret)
+        state.reject_put_if_exists = True
+        # 在目标盘制造残缺剧集（缺第2集，且目标盘 poster.jpg 损坏为 0 字节）
+        state.files["/Teldrive[短剧]/老剧存货A [已完结]"] = {
+            "第001集.mp4": b"D" * 2048,
+            "poster.jpg": b"",
+            "README.md": b"OLD",
+        }
+        state.files["/Person/duanju/老剧存货A"] = {
+            "第001集.mp4": b"D" * 2048,
+            "第002集.mp4": b"E" * 2048,
+            "poster.jpg": b"VALID_POSTER",
+        }
+        # 重生之（都市）神医 已完结但总集数3、缺第2集，模拟仅靠 max_episode 会误跳过的场景
+        state.files["/Teldrive[短剧]/重生之（都市）神医 [已完结]"] = {
+            "第001集.mp4": b"R" * 1024,
+            "第003集.mp4": b"R" * 1024,
+            "README.md": b"OLD_README",
+        }
+        server = start_mock_server(state)
+        base_url = f"http://127.0.0.1:{server.server_port}"
+
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                env_file = root / ".env"
+                env_file.write_text(
+                    "\n".join(
+                        [
+                            f"OPENLIST_BASE_URL={base_url}",
+                            "OPENLIST_TOKEN=mock_jwt_token",
+                            "OPENLIST_TARGET_DIR=/Teldrive[短剧]",
+                            "OPENLIST_LEGACY_DIR=/Person/duanju",
+                            f"SOURCE_API_BASE={base_url}",
+                            f"SOURCE_APP_SECRET={secret}",
+                            "CIRCUIT_BREAKER_MAX_FAILURES=1",
+                            "UPLOAD_DELAY_MIN=0",
+                            "UPLOAD_DELAY_MAX=0",
+                            "DOWNLOAD_DELAY_MIN=0",
+                            "DOWNLOAD_DELAY_MAX=0",
+                            "MAIL_ENABLED=false",
+                            "GIT_AUTO_PUSH=false",
+                            f"STATE_DIR={root / 'state'}",
+                            f"CACHE_DIR={root / 'tmp_downloads'}",
+                            f"LOG_DIR={root / 'logs'}",
+                            f"RUN_DIR={root / 'run'}",
+                            f"HISTORY_DIR={root / 'history'}",
+                        ]
+                    ),
+                    encoding="utf-8",
+                )
+                with mock.patch.dict(os.environ, {}, clear=True):
+                    cfg = load_config(project_root=root, env_file=env_file)
+                cfg.ensure_local_dirs()
+                logger = setup_logger(cfg.log_dir, "2026-12-06", secrets=cfg.secret_values())
+                openlist = OpenListClient(cfg, logger)
+                source = SourceApiClient(cfg, logger)
+                quota = QuotaLedger(cfg, date_key="2026-12-06")
+                engine = SyncEngine(cfg, openlist, source, quota, logger)
+
+                # 1. 验证多次覆盖已存在 README.md 即使 CIRCUIT_BREAKER_MAX_FAILURES=1 也不会误触发熔断
+                readme_tmp = cfg.cache_dir / "test_readme.md"
+                for idx in range(3):
+                    readme_tmp.write_text(f"README v{idx}", encoding="utf-8")
+                    engine._put_overwrite_text_file(
+                        readme_tmp,
+                        "/Teldrive[短剧]/重生之（都市）神医 [已完结]/README.md",
+                        "/Teldrive[短剧]/重生之（都市）神医 [已完结]",
+                        "README.md",
+                        exists=True,
+                    )
+                    # 即使调用方误传 exists=False 也不应累计失败计数
+                    engine._put_overwrite_text_file(
+                        readme_tmp,
+                        "/Teldrive[短剧]/重生之（都市）神医 [已完结]/README.md",
+                        "/Teldrive[短剧]/重生之（都市）神医 [已完结]",
+                        "README.md",
+                        exists=False,
+                    )
+                self.assertEqual(int(quota.today.get("consecutive_failures") or 0), 0)
+
+                # 2. 验证 aux_files 迁移发现目标端为 0 字节损坏文件时不误删老家文件，而是重新迁移覆盖
+                engine.execute(dry_run=False)
+                self.assertEqual(
+                    state.files["/Teldrive[短剧]/老剧存货A [已完结]"]["poster.jpg"],
+                    b"VALID_POSTER",
+                )
+
+                # 2.5 验证 Tier 1 缺集判定按实际集数/缺口比对：即使已完结且 max_episode=3，缺第 2 集仍会被识别追更
+                from drama_sync.inventory import build_dual_inventory
+                from drama_sync.source_api import SourceDrama, SourceEpisode
+
+                snap = build_dual_inventory(openlist, cfg, logger, save_manifest=False)
+                fake_src_gap = SourceDrama(
+                    drama_id="105",
+                    raw_title="重生之(都市)神医",
+                    canonical_title="重生之(都市)神医",
+                    match_key=drama_match_key("重生之(都市)神医"),
+                    is_ended=True,
+                    total_episodes=3,
+                    episodes=[
+                        SourceEpisode(episode_num=1),
+                        SourceEpisode(episode_num=2),
+                        SourceEpisode(episode_num=3),
+                    ],
+                )
+                with mock.patch.object(source, "fetch_drama_detail", return_value=fake_src_gap):
+                    gap_candidates = engine._find_tier1_candidates(snap, [fake_src_gap])
+                self.assertEqual(len(gap_candidates), 1)
+                self.assertEqual([ep.episode_num for ep in gap_candidates[0][2]], [2])
+
+                # 3. 预缓存路由后再次运行，应跳过冗余 probe_endpoints() 探测
+                res_cached = SyncEngine(cfg, openlist, SourceApiClient(cfg, logger), QuotaLedger(cfg, date_key="2026-12-07"), logger).execute(
+                    dry_run=False
+                )
+                self.assertTrue(res_cached.api_probe_report.get("skipped_probe"))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_tier3_quota_exceeded_creates_no_empty_folder(self) -> None:
+        secret = "tier3_empty_guard_secret"
+        state = MockBackendState(secret)
+        # 清空老存货与连载更新需求，只保留第三优先级新剧 全新短剧B（每集 1024 字节）
+        state.files = {
+            "/Teldrive[短剧]/霸总归来 [已完结]": {
+                "第001集.mp4": b"A" * 1024,
+                "第002集.mp4": b"B" * 1024,
+                "第003集.mp4": b"C" * 1024,
+                "第004集.mp4": b"D" * 1024,
+            },
+            "/Teldrive[短剧]/重生之（都市）神医 [已完结]": {
+                "第001集.mp4": b"R" * 1024,
+            },
+        }
+        state.d1_ended = True
+        server = start_mock_server(state)
+        base_url = f"http://127.0.0.1:{server.server_port}"
+
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                env_file = root / ".env"
+                env_file.write_text(
+                    "\n".join(
+                        [
+                            f"OPENLIST_BASE_URL={base_url}",
+                            "OPENLIST_TOKEN=mock_jwt_token",
+                            "OPENLIST_TARGET_DIR=/Teldrive[短剧]",
+                            "OPENLIST_LEGACY_DIR=/Person/duanju",
+                            f"SOURCE_API_BASE={base_url}",
+                            f"SOURCE_APP_SECRET={secret}",
+                            "DAILY_MAX_GB=1",
+                            "DAILY_MAX_FILES=80",
+                            "UPLOAD_DELAY_MIN=0",
+                            "UPLOAD_DELAY_MAX=0",
+                            "DOWNLOAD_DELAY_MIN=0",
+                            "DOWNLOAD_DELAY_MAX=0",
+                            "MAIL_ENABLED=false",
+                            "GIT_AUTO_PUSH=false",
+                            f"STATE_DIR={root / 'state'}",
+                            f"CACHE_DIR={root / 'tmp_downloads'}",
+                            f"LOG_DIR={root / 'logs'}",
+                            f"RUN_DIR={root / 'run'}",
+                            f"HISTORY_DIR={root / 'history'}",
+                        ]
+                    ),
+                    encoding="utf-8",
+                )
+                with mock.patch.dict(os.environ, {}, clear=True):
+                    cfg = load_config(project_root=root, env_file=env_file)
+                cfg.ensure_local_dirs()
+                logger = setup_logger(cfg.log_dir, "2026-12-06", secrets=cfg.secret_values())
+                quota = QuotaLedger(cfg, date_key="2026-12-06")
+                # 仅留 500 字节余量，不足以容纳第 1 集（1024 字节）
+                quota.today["written_bytes"] = cfg.daily_max_bytes - 500
+
+                res = SyncEngine(cfg, OpenListClient(cfg, logger), SourceApiClient(cfg, logger), quota, logger).execute(
+                    dry_run=False
+                )
+                self.assertEqual(res.status, "quota_reached")
+                self.assertNotIn("/Teldrive[短剧]/全新短剧B [连载中]", state.files)
+                self.assertEqual(state.cover_downloads, [])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_public_history_sanitization_and_git_rebase_abort(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            bare_repo = tmp / "remote.git"
+            seed_repo = tmp / "seed"
+            work_repo = tmp / "work"
+
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(bare_repo)], check=True, capture_output=True)
+            subprocess.run(["git", "clone", str(bare_repo), str(seed_repo)], check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "tester"], cwd=seed_repo, check=True)
+            subprocess.run(["git", "config", "user.email", "tester@example.com"], cwd=seed_repo, check=True)
+            (seed_repo / "history").mkdir(exist_ok=True)
+            (seed_repo / "history" / "2026-12-06.md").write_text("# remote init\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=seed_repo, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=seed_repo, check=True)
+            subprocess.run(["git", "push", "origin", "main"], cwd=seed_repo, check=True, capture_output=True)
+
+            # 克隆工作副本，然后在远端制造同文件冲突提交
+            subprocess.run(["git", "clone", str(bare_repo), str(work_repo)], check=True, capture_output=True)
+            (seed_repo / "history" / "2026-12-06.md").write_text("# remote conflicting line\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=seed_repo, check=True)
+            subprocess.run(["git", "commit", "-m", "remote edit"], cwd=seed_repo, check=True)
+            subprocess.run(["git", "push", "origin", "main"], cwd=seed_repo, check=True, capture_output=True)
+
+            env_file = work_repo / ".env"
+            env_file.write_text(
+                "\n".join(
+                    [
+                        "OPENLIST_BASE_URL=http://10.20.30.40:5244",
+                        "OPENLIST_TOKEN=openlist_tok_secret",
+                        "OPENLIST_TARGET_DIR=/Teldrive[短剧]",
+                        "OPENLIST_LEGACY_DIR=/Person/duanju",
+                        "SOURCE_API_BASE=https://secret-source.example.org",
+                        "SOURCE_APP_SECRET=app_secret_xyz",
+                        "SMTP_HOST=smtp.private.org",
+                        "SMTP_USER=bot_sender@private.org",
+                        "SMTP_PASS=smtp_pass_xyz",
+                        "SMTP_TO=owner_recv@private.org",
+                        "GIT_AUTO_PUSH=true",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=True):
+                cfg = load_config(project_root=work_repo, env_file=env_file)
+            cfg.ensure_local_dirs()
+            logger = setup_logger(cfg.log_dir, "2026-12-06", secrets=cfg.secret_values())
+            quota = QuotaLedger(cfg, date_key="2026-12-06")
+            res = RunExecutionResult(
+                date_str="2026-12-06",
+                started_at="2026-12-06 03:00:00",
+                ended_at="2026-12-06 03:05:00",
+                duration_sec=300.0,
+                dry_run=False,
+                status="error",
+                stop_reason="连接 https://secret-source.example.org/api/videos 失败 (SMTP bot_sender@private.org)",
+                warnings=[
+                    "HTTPSConnectionPool(host='secret-source.example.org', port=443): OpenList http://10.20.30.40:5244/api 通知 owner_recv@private.org"
+                ],
+            )
+
+            hist_path = write_and_push_history(cfg, quota, res, logger)
+            md_content = hist_path.read_text(encoding="utf-8")
+            for sensitive in (
+                "secret-source.example.org",
+                "10.20.30.40",
+                "smtp.private.org",
+                "bot_sender@private.org",
+                "owner_recv@private.org",
+                "app_secret_xyz",
+            ):
+                self.assertNotIn(sensitive, md_content)
+            # 验证 pull --rebase 冲突时已自动 rebase --abort，未留下 rebase-merge/rebase-apply
+            self.assertFalse((work_repo / ".git" / "rebase-merge").exists())
+            self.assertFalse((work_repo / ".git" / "rebase-apply").exists())
+
+    def test_run_detached_midnight_status(self) -> None:
+        script_src = Path(__file__).resolve().parent.parent / "scripts" / "run_detached.sh"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "scripts").mkdir()
+            target_script = root / "scripts" / "run_detached.sh"
+            shutil.copy2(script_src, target_script)
+            target_script.chmod(0o755)
+            (root / "state").mkdir()
+            (root / "run").mkdir()
+            (root / "logs").mkdir()
+
+            today_cst = today_str("Asia/Shanghai")
+            # 模拟昨日启动、跨午夜后今日结束：今日配额账本尚未建档，但 run/status.json 已写入今日结束终态
+            (root / "state" / "daily_quota.json").write_text(json.dumps({"days": {}}), encoding="utf-8")
+            (root / "run" / "status.json").write_text(
+                json.dumps(
+                    {
+                        "state": "completed",
+                        "started_at": "2026-01-01 23:55:00",
+                        "ended_at": f"{today_cst} 00:05:00",
+                        "stop_reason": "跨午夜完成",
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            (root / "logs" / "sync_yesterday.log").write_text("midnight log line\n", encoding="utf-8")
+
+            proc = subprocess.run(
+                ["bash", str(target_script), "status"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("STATE=completed", proc.stdout)
+            self.assertIn("midnight log line", proc.stdout)
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from .config import AppConfig
 from .inventory import (
@@ -19,7 +19,7 @@ from .inventory import (
     save_manifest_file,
 )
 from .lock import write_run_status
-from .openlist_client import OpenListClient, OpenListError, RateLimitCircuitBreakerError
+from .openlist_client import OpenListClient, OpenListEntry, OpenListError, RateLimitCircuitBreakerError
 from .quota import QuotaExceededStop, QuotaLedger
 from .source_api import (
     QuotaPrecheckExceededError,
@@ -191,6 +191,7 @@ class SyncEngine:
         created_folders: Dict[str, str],
         default_ended: bool = False,
         dry_run: bool = False,
+        create_remote: bool = True,
     ) -> str:
         """确定目标网盘上的剧集文件夹路径，并在完结状态变化时自动重命名文件夹。"""
         desired_name = format_target_folder_name(canonical_title, is_ended, default_ended=default_ended)
@@ -213,6 +214,8 @@ class SyncEngine:
                     self.logger.info("[目录状态同步] 已自动重命名文件夹: %s -> %s", teldrive_side.folder_name, desired_name)
                     teldrive_side.folder_name = desired_name
                     teldrive_side.folder_path = new_path
+                    if is_ended is not None:
+                        teldrive_side.is_ended = is_ended
                     for ep_file in teldrive_side.episodes.values():
                         ep_file.remote_path = f"{new_path}/{ep_file.name}"
                     for extra_vid in teldrive_side.extra_videos:
@@ -226,9 +229,11 @@ class SyncEngine:
             return created_folders[mkey]
 
         folder_path = f"{self.config.openlist_target_dir.rstrip('/')}/{desired_name}"
-        if not dry_run:
+        if not dry_run and create_remote:
             self.openlist.mkdir(folder_path)
-        created_folders[mkey] = folder_path
+            created_folders[mkey] = folder_path
+        elif dry_run:
+            created_folders[mkey] = folder_path
         return folder_path
 
     def _upload_and_verify(
@@ -236,6 +241,7 @@ class SyncEngine:
         local_file: Path,
         remote_path: str,
         expected_size: int,
+        ignore_exist_failure: bool = False,
     ) -> None:
         try:
             self.openlist.put_file(remote_path, local_file)
@@ -244,6 +250,9 @@ class SyncEngine:
         except RateLimitCircuitBreakerError:
             raise
         except OpenListError as exc:
+            msg_low = str(exc).lower()
+            if ignore_exist_failure and ("exist" in msg_low or "已存在" in str(exc)):
+                raise
             failures = self.quota.record_failure(persist=True)
             if failures >= self.config.circuit_breaker_max_failures:
                 raise RateLimitCircuitBreakerError(
@@ -393,27 +402,35 @@ class SyncEngine:
         drama_title: str,
         tier: str,
         is_colocated: bool,
-        existing_teldrive_aux_names: Set[str],
+        existing_teldrive_aux: Dict[str, OpenListEntry],
         result: RunExecutionResult,
         snapshot: Optional[InventorySnapshot] = None,
     ) -> None:
         if not self.config.migrate_aux_files:
             return
         for aux in list(legacy_side.aux_files):
-            if aux.name in existing_teldrive_aux_names:
-                self.openlist.remove(legacy_side.folder_path, [aux.name])
-                self._remove_from_legacy_snapshot(snapshot, drama_title, None, aux.name, aux.size, is_aux=True)
-                continue
+            remote_target_path = f"{target_folder.rstrip('/')}/{aux.name}"
+            existing_entry = existing_teldrive_aux.get(aux.name)
+            if existing_entry is not None:
+                size_ok = existing_entry.size > 0 and (aux.size <= 0 or existing_entry.size == aux.size)
+                if size_ok and self.openlist.verify_remote_file(remote_target_path, expected_size=existing_entry.size):
+                    self.openlist.remove(legacy_side.folder_path, [aux.name])
+                    self._remove_from_legacy_snapshot(snapshot, drama_title, None, aux.name, aux.size, is_aux=True)
+                    continue
             ok, reason = self.quota.can_write(expected_bytes=aux.size, is_video=False)
             if not ok:
                 raise QuotaExceededStop(reason)
             self._ensure_local_disk_safe(needed_bytes=aux.size)
             local_temp = self.config.cache_dir / safe_filename(f"aux_{drama_title}_{aux.name}")
-            remote_target_path = f"{target_folder.rstrip('/')}/{aux.name}"
             try:
                 downloaded = self.openlist.download_file(
                     f"{legacy_side.folder_path}/{aux.name}", local_temp, expected_size=aux.size or None
                 )
+                if existing_entry is not None:
+                    try:
+                        self.openlist.remove(target_folder, [aux.name])
+                    except OpenListError:
+                        pass
                 self._upload_and_verify(local_temp, remote_target_path, expected_size=downloaded)
                 self.openlist.remove(legacy_side.folder_path, [aux.name])
             finally:
@@ -453,7 +470,8 @@ class SyncEngine:
         tier: str,
         result: RunExecutionResult,
         snapshot: Optional[InventorySnapshot] = None,
-    ) -> None:
+        before_upload: Optional[Callable[[], None]] = None,
+    ) -> bool:
         assert self.source_api is not None
         ok, reason = self.quota.can_write(expected_bytes=ep.size_bytes, is_video=True)
         if not ok:
@@ -464,9 +482,9 @@ class SyncEngine:
             warn = f"{drama.canonical_title} 第{ep.episode_num}集 未获取到有效播放地址，已跳过"
             result.warnings.append(warn)
             self.logger.warning(warn)
-            return
+            return False
 
-        expected_size = ep.size_bytes or self.source_api.head_content_length(play_url)
+        expected_size = ep.size_bytes or self.source_api.head_content_length(play_url, extra_headers=ep.cdn_headers)
         if expected_size > 0:
             ok, reason = self.quota.can_write(expected_bytes=expected_size, is_video=True)
             if not ok:
@@ -490,6 +508,9 @@ class SyncEngine:
             ok, reason = self.quota.can_write(expected_bytes=downloaded, is_video=True)
             if not ok:
                 raise QuotaExceededStop(reason)
+
+            if before_upload is not None:
+                before_upload()
 
             self._upload_and_verify(local_temp, remote_target_path, expected_size=downloaded)
         except QuotaPrecheckExceededError as exc:
@@ -538,14 +559,26 @@ class SyncEngine:
             self.config.daily_max_files,
         )
         self.quota.sleep_after_upload()
+        return True
 
     def _put_overwrite_text_file(self, local_file: Path, remote_path: str, folder_path: str, file_name: str, exists: bool) -> None:
         size = local_file.stat().st_size
-        try:
-            self._upload_and_verify(local_file, remote_path, size)
-        except OpenListError as exc:
-            if exists and ("exist" in str(exc).lower() or "已存在" in str(exc)):
+        if exists:
+            try:
                 self.openlist.remove(folder_path, [file_name])
+            except OpenListError:
+                pass
+            self._upload_and_verify(local_file, remote_path, size)
+            return
+
+        try:
+            self._upload_and_verify(local_file, remote_path, size, ignore_exist_failure=True)
+        except OpenListError as exc:
+            if "exist" in str(exc).lower() or "已存在" in str(exc):
+                try:
+                    self.openlist.remove(folder_path, [file_name])
+                except OpenListError:
+                    pass
                 self._upload_and_verify(local_file, remote_path, size)
             else:
                 raise
@@ -687,12 +720,13 @@ class SyncEngine:
             if not src:
                 continue
             tel_ended_ok = local_drama.teldrive is None or local_drama.teldrive.folder_name.endswith("[已完结]")
-            if (
-                local_drama.is_ended is True
-                and tel_ended_ok
-                and src.total_episodes > 0
-                and src.total_episodes <= local_drama.max_episode
-            ):
+            local_eps_precheck = local_drama.all_episode_nums
+            has_all_episodes = (
+                src.total_episodes > 0
+                and len(local_eps_precheck) >= src.total_episodes
+                and set(range(1, src.total_episodes + 1)).issubset(local_eps_precheck)
+            )
+            if local_drama.is_ended is True and tel_ended_ok and has_all_episodes:
                 continue
 
             detailed = self.source_api.fetch_drama_detail(src)
@@ -757,13 +791,22 @@ class SyncEngine:
             source_catalog: List[SourceDrama] = []
             if self.source_api:
                 try:
-                    probe = self.source_api.probe_endpoints()
-                    result.api_probe_report = probe
-                    self.logger.info(
-                        "源站接口探测结果: 目录接口=%s, 详情接口=%s",
-                        probe.get("catalog_path") or "未命中",
-                        probe.get("detail_path") or "未命中",
-                    )
+                    if self.source_api.has_cached_routes():
+                        probe = self.source_api.cached_route_summary()
+                        result.api_probe_report = probe
+                        self.logger.info(
+                            "源站接口复用已缓存路由: 目录接口=%s, 详情接口=%s",
+                            probe.get("catalog_path") or "未命中",
+                            probe.get("detail_path") or "未命中",
+                        )
+                    else:
+                        probe = self.source_api.probe_endpoints()
+                        result.api_probe_report = probe
+                        self.logger.info(
+                            "源站接口探测结果: 目录接口=%s, 详情接口=%s",
+                            probe.get("catalog_path") or "未命中",
+                            probe.get("detail_path") or "未命中",
+                        )
                     source_catalog = self.source_api.fetch_catalog()
                     self.logger.info("源站目录拉取完成，共获取 %d 部短剧候选。", len(source_catalog))
                 except SourceRateLimitError:
@@ -812,7 +855,7 @@ class SyncEngine:
                     default_ended=False,
                 )
                 existing_teldrive_eps = dict(local_drama.teldrive.episodes) if local_drama.teldrive else {}
-                existing_aux = {a.name for a in local_drama.teldrive.aux_files} if local_drama.teldrive else set()
+                existing_aux = {a.name: a for a in local_drama.teldrive.aux_files} if local_drama.teldrive else {}
 
                 # 顺带合拢：若旧集数仍在 OneDrive，优先搬运旧集数到目标盘
                 if local_drama.legacy is not None:
@@ -936,7 +979,7 @@ class SyncEngine:
                     default_ended=True,
                 )
                 existing_teldrive_eps = dict(local_drama.teldrive.episodes) if local_drama.teldrive else {}
-                existing_aux = {a.name for a in local_drama.teldrive.aux_files} if local_drama.teldrive else set()
+                existing_aux = {a.name: a for a in local_drama.teldrive.aux_files} if local_drama.teldrive else {}
 
                 for ep_num in sorted(legacy_side.episodes.keys()):
                     ep_file = legacy_side.episodes[ep_num]
@@ -1030,27 +1073,44 @@ class SyncEngine:
                         detailed.is_ended,
                         created_folders,
                         default_ended=False,
+                        create_remote=False,
                     )
-                    self._sync_drama_metadata(
-                        title=detailed.canonical_title,
-                        src_drama=detailed,
-                        target_folder=target_folder,
-                        total_episodes=detailed.total_episodes or len(detailed.episodes),
-                        is_ended=detailed.is_ended,
-                        tier="new",
-                        result=result,
-                        refresh_readme=True,
-                        default_ended=False,
-                    )
+                    folder_created = False
+                    metadata_synced = False
+
+                    def _ensure_new_drama_folder(
+                        _folder: str = target_folder,
+                        _mkey: str = drama_match_key(detailed.canonical_title),
+                    ) -> None:
+                        nonlocal folder_created
+                        if not folder_created:
+                            self.openlist.mkdir(_folder)
+                            created_folders[_mkey] = _folder
+                            folder_created = True
+
                     for ep in sorted(detailed.episodes, key=lambda e: e.episode_num):
-                        self._download_and_upload_source_episode(
+                        uploaded = self._download_and_upload_source_episode(
                             drama=detailed,
                             ep=ep,
                             target_folder=target_folder,
                             tier="new",
                             result=result,
                             snapshot=snapshot,
+                            before_upload=_ensure_new_drama_folder,
                         )
+                        if uploaded and not metadata_synced:
+                            self._sync_drama_metadata(
+                                title=detailed.canonical_title,
+                                src_drama=detailed,
+                                target_folder=target_folder,
+                                total_episodes=detailed.total_episodes or len(detailed.episodes),
+                                is_ended=detailed.is_ended,
+                                tier="new",
+                                result=result,
+                                refresh_readme=True,
+                                default_ended=False,
+                            )
+                            metadata_synced = True
             else:
                 self.logger.info("无可用源站新剧目录，跳过第三优先级。")
 
@@ -1208,7 +1268,7 @@ class SyncEngine:
             planned_bytes = 0
             for ep_num in sorted(legacy_side.episodes.keys()):
                 ep_file = legacy_side.episodes[ep_num]
-                if ep_num in tel_eps and (ep_file.size <= 0 or tel_eps[ep_num].size == ep_file.size):
+                if ep_num in tel_eps and tel_eps[ep_num].size > 0 and (ep_file.size <= 0 or tel_eps[ep_num].size == ep_file.size):
                     result.dedup_cleaned.append(f"{local_drama.canonical_title} 第{ep_num}集（目标盘已有，可免配额直接清理）")
                     continue
                 if rem_files <= 0 or (ep_file.size > 0 and rem_bytes < ep_file.size):

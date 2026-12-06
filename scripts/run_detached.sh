@@ -59,6 +59,67 @@ except Exception:
 PYEOF
 }
 
+read_effective_status() {
+  "$PYTHON_BIN" - "$QUOTA_FILE" "$STATUS_FILE" <<'PYEOF'
+import json, sys
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+quota_path, status_path = sys.argv[1], sys.argv[2]
+today = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d")
+terminal = {"completed", "quota_reached", "circuit_broken", "error"}
+
+quota_status = "idle"
+try:
+    with open(quota_path, "r", encoding="utf-8") as f:
+        qdata = json.load(f)
+    day = (qdata.get("days") or {}).get(today) or {}
+    quota_status = str(day.get("status") or "idle")
+except Exception:
+    quota_status = "idle"
+
+if quota_status in terminal:
+    print(quota_status)
+    raise SystemExit(0)
+
+# 跨午夜场景或异常退出：结合 run/status.json 判定真实终态
+try:
+    with open(status_path, "r", encoding="utf-8") as f:
+        sdata = json.load(f)
+    st = str(sdata.get("state") or "")
+    ended_at = str(sdata.get("ended_at") or "")
+    started_at = str(sdata.get("started_at") or "")
+    if st == "running":
+        print("error")
+        raise SystemExit(0)
+    if st in terminal and (ended_at.startswith(today) or started_at.startswith(today)):
+        print(st)
+        raise SystemExit(0)
+except Exception:
+    pass
+
+print(quota_status)
+PYEOF
+}
+
+resolve_latest_sync_log() {
+  local today_cst="$1"
+  local candidate="$PROJECT_ROOT/logs/sync_${today_cst}.log"
+  if [[ -f "$candidate" ]]; then
+    echo "$candidate"
+    return 0
+  fi
+  local latest
+  latest="$(ls -1t "$PROJECT_ROOT"/logs/sync_*.log 2>/dev/null | head -n 1 || true)"
+  if [[ -n "$latest" ]]; then
+    echo "$latest"
+  fi
+}
+
+cleanup_old_detached_logs() {
+  find "$PROJECT_ROOT/logs" -maxdepth 1 -type f \( -name 'detached_*.log' -o -name 'sync_*.log' -o -name 'dry_run_*.log' -o -name 'mail_preview_*.html' \) -mtime +14 -delete 2>/dev/null || true
+}
+
 case "$ACTION" in
   start)
     FORCE_FLAG=""
@@ -84,6 +145,8 @@ case "$ACTION" in
       fi
     fi
 
+    cleanup_old_detached_logs
+
     TODAY_CST="$(TZ=Asia/Shanghai date +%F)"
     NOHUP_LOG="$PROJECT_ROOT/logs/detached_${TODAY_CST}.log"
 
@@ -103,7 +166,7 @@ case "$ACTION" in
 
   status)
     TODAY_CST="$(TZ=Asia/Shanghai date +%F)"
-    SYNC_LOG="$PROJECT_ROOT/logs/sync_${TODAY_CST}.log"
+    SYNC_LOG="$(resolve_latest_sync_log "$TODAY_CST")"
     if is_lock_held; then
       RUNNING_PID="$(cat "$PID_FILE" 2>/dev/null || echo 'unknown')"
       echo "STATE=running"
@@ -111,22 +174,22 @@ case "$ACTION" in
       if [[ -f "$STATUS_FILE" ]]; then
         cat "$STATUS_FILE"
       fi
-      if [[ -f "$SYNC_LOG" ]]; then
+      if [[ -n "$SYNC_LOG" && -f "$SYNC_LOG" ]]; then
         echo ""
-        echo "=== 今日最新日志 (最后 25 行) ==="
+        echo "=== 最新日志 ($(basename "$SYNC_LOG") 最后 25 行) ==="
         tail -n 25 "$SYNC_LOG"
       fi
       exit 0
     fi
 
-    TODAY_STATUS="$(read_today_quota_status)"
-    echo "STATE=${TODAY_STATUS}"
+    EFFECTIVE_STATUS="$(read_effective_status)"
+    echo "STATE=${EFFECTIVE_STATUS}"
     if [[ -f "$STATUS_FILE" ]]; then
       cat "$STATUS_FILE"
     fi
-    if [[ -f "$SYNC_LOG" ]]; then
+    if [[ -n "$SYNC_LOG" && -f "$SYNC_LOG" ]]; then
       echo ""
-      echo "=== 今日最新日志 (最后 30 行) ==="
+      echo "=== 最新日志 ($(basename "$SYNC_LOG") 最后 30 行) ==="
       tail -n 30 "$SYNC_LOG"
     fi
     ;;

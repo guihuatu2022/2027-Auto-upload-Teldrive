@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from .config import AppConfig
-from .logger import sanitize_text
+from .logger import sanitize_public_text, sanitize_text
 from .quota import QuotaLedger
 from .sync_engine import RunExecutionResult
 from .utils import bytes_to_gb, format_bytes, format_duration, format_episode_ranges
@@ -164,7 +164,12 @@ def render_daily_history_markdown(
 
     lines.append("")
     raw_md = "\n".join(lines)
-    return sanitize_text(raw_md, config.secret_values())
+    return sanitize_public_text(
+        raw_md,
+        secrets=config.secret_values(),
+        urls_or_hosts=[config.source_api_base, config.openlist_base_url, config.smtp_host],
+        emails=[config.smtp_user, config.smtp_from, *config.smtp_to],
+    )
 
 
 def write_and_push_history(
@@ -227,6 +232,9 @@ def write_and_push_history(
         return proc
 
     try:
+        if (repo_dir / ".git" / "rebase-merge").exists() or (repo_dir / ".git" / "rebase-apply").exists():
+            _run_git(["rebase", "--abort"], check=False)
+
         if _run_git(["config", "user.name"], check=False).returncode != 0:
             _run_git(["config", "user.name", "drama-sync-bot"], check=True)
         if _run_git(["config", "user.email"], check=False).returncode != 0:
@@ -242,16 +250,31 @@ def write_and_push_history(
         commit_msg = f"chore(history): 归档 {result.date_str} 短剧同步日志"
         _run_git(["commit", "-m", commit_msg], check=True)
 
-        # pull --rebase 再 push，避免远端有其他提交导致冲突
+        # pull --rebase 再 push，避免远端有其他提交导致冲突；若变基冲突则立即 abort 防止仓库卡死
         pull_proc = _run_git(["pull", "--rebase", config.git_remote, config.git_branch], check=False)
         if pull_proc.returncode != 0:
-            err = sanitize_text((pull_proc.stderr or pull_proc.stdout or "").strip(), secrets)
-            logger.warning("git pull --rebase 未成功（将尝试直接推送）: %s", err)
+            err = sanitize_public_text(
+                (pull_proc.stderr or pull_proc.stdout or "").strip(),
+                secrets=secrets,
+                urls_or_hosts=[config.source_api_base, config.openlist_base_url, config.smtp_host],
+                emails=[config.smtp_user, config.smtp_from, *config.smtp_to],
+            )
+            if (repo_dir / ".git" / "rebase-merge").exists() or (repo_dir / ".git" / "rebase-apply").exists():
+                _run_git(["rebase", "--abort"], check=False)
+            logger.warning("git pull --rebase 未成功（已中止变基恢复工作区，将尝试直接推送）: %s", err)
 
         _run_git(["push", config.git_remote, config.git_branch], check=True)
         logger.info("已成功推送每日归档日志到 %s/%s。", config.git_remote, config.git_branch)
     except Exception as exc:
-        logger.warning("Git 自动提交推送日志失败（不影响本地归档文件）: %s", sanitize_text(str(exc), secrets))
+        logger.warning(
+            "Git 自动提交推送日志失败（不影响本地归档文件）: %s",
+            sanitize_public_text(
+                str(exc),
+                secrets=secrets,
+                urls_or_hosts=[config.source_api_base, config.openlist_base_url, config.smtp_host],
+                emails=[config.smtp_user, config.smtp_from, *config.smtp_to],
+            ),
+        )
     finally:
         if askpass_path and askpass_path.exists():
             askpass_path.unlink(missing_ok=True)

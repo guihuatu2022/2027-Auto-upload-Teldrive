@@ -8,6 +8,7 @@ import random
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -597,11 +598,42 @@ class SourceApiClient:
             raw=item,
         )
 
-    def fetch_catalog(self, max_pages: int = 20) -> List[SourceDrama]:
-        """获取源站短剧目录（使用 page 分页与 data.pagination 自动判断下一页）。"""
+    def has_cached_routes(self) -> bool:
+        """判断是否已有配置或缓存的目录/详情接口路由。"""
+        has_catalog = bool(self.config.source_catalog_paths or self.profile.get("catalog_path"))
+        has_detail = bool(self.config.source_detail_paths or self.profile.get("detail_path"))
+        return has_catalog and has_detail
+
+    def cached_route_summary(self) -> Dict[str, Any]:
+        """返回当前已生效或缓存的接口路由摘要。"""
         catalog_path = (
             self.config.source_catalog_paths[0]
             if self.config.source_catalog_paths
+            else self.profile.get("catalog_path")
+        )
+        detail_path = (
+            self.config.source_detail_paths[0]
+            if self.config.source_detail_paths
+            else self.profile.get("detail_path")
+        )
+        play_path = (
+            self.config.source_play_paths[0]
+            if self.config.source_play_paths
+            else self.profile.get("play_path")
+        )
+        return {
+            "catalog_path": catalog_path,
+            "detail_path": detail_path,
+            "play_path": play_path,
+            "skipped_probe": True,
+        }
+
+    def fetch_catalog(self, max_pages: int = 20) -> List[SourceDrama]:
+        """获取源站短剧目录（使用 page 分页与 data.pagination 自动判断下一页）。"""
+        from_config = bool(self.config.source_catalog_paths)
+        catalog_path = (
+            self.config.source_catalog_paths[0]
+            if from_config
             else self.profile.get("catalog_path")
         )
         if not catalog_path:
@@ -614,9 +646,37 @@ class SourceApiClient:
 
         dramas_by_key: Dict[str, SourceDrama] = {}
         for page in range(1, max_pages + 1):
-            status, data, _ = self._get_json(catalog_path, params={"page": page})
+            try:
+                status, data, _ = self._get_json(catalog_path, params={"page": page})
+            except SourceRateLimitError:
+                raise
+            except SourceApiError:
+                if page == 1 and not from_config and self.profile.get("catalog_path"):
+                    # 缓存的目录路由失效时自愈重探一次
+                    self.profile.pop("catalog_path", None)
+                    probe = self.probe_endpoints()
+                    new_path = probe.get("catalog_path")
+                    if new_path and new_path != catalog_path:
+                        catalog_path = new_path
+                        status, data, _ = self._get_json(catalog_path, params={"page": page})
+                    else:
+                        raise
+                else:
+                    raise
             if status != 200 or data is None:
-                break
+                if page == 1 and not from_config and self.profile.get("catalog_path"):
+                    self.profile.pop("catalog_path", None)
+                    probe = self.probe_endpoints()
+                    new_path = probe.get("catalog_path")
+                    if new_path and new_path != catalog_path:
+                        catalog_path = new_path
+                        status, data, _ = self._get_json(catalog_path, params={"page": page})
+                        if status != 200 or data is None:
+                            break
+                    else:
+                        break
+                else:
+                    break
             items, _, has_more = _extract_list_and_total(data)
             if not items:
                 break
@@ -804,15 +864,17 @@ class SourceApiClient:
 
         return ""
 
-    def head_content_length(self, url: str) -> int:
+    def head_content_length(self, url: str, extra_headers: Optional[Dict[str, str]] = None) -> int:
         """尝试通过 HEAD 获取非 HLS 文件大小；HLS 清单跳过并返回 0。"""
         resolved = self.resolve_url(url)
         if not resolved or _is_hls_url(resolved):
             return 0
         try:
+            headers = dict(extra_headers or {})
+            headers["User-Agent"] = self.user_agent
             resp = self.session.head(
                 resolved,
-                headers={"User-Agent": self.user_agent},
+                headers=headers,
                 allow_redirects=True,
                 timeout=self.config.source_api_timeout,
             )
@@ -854,39 +916,46 @@ class SourceApiClient:
             cmd.extend(["-bsf:a", "aac_adtstoasc"])
         cmd.extend(["-movflags", "+faststart", str(part_path)])
 
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         deadline = time.monotonic() + self.config.source_download_timeout
 
-        try:
-            while proc.poll() is None:
-                if time.monotonic() > deadline:
-                    proc.kill()
-                    proc.wait(timeout=5)
-                    raise SourceApiError(f"ffmpeg 下载 HLS 超时（超过 {self.config.source_download_timeout} 秒）")
-                if max_allowed_bytes is not None and part_path.exists():
-                    cur_size = part_path.stat().st_size
-                    if cur_size > max_allowed_bytes:
+        with tempfile.TemporaryFile(mode="w+b") as stderr_fp:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr_fp,
+            )
+            try:
+                while proc.poll() is None:
+                    if time.monotonic() > deadline:
                         proc.kill()
                         proc.wait(timeout=5)
-                        raise QuotaPrecheckExceededError(
-                            f"视频封装已达 {cur_size} 字节，超出今日剩余可用配额 ({max_allowed_bytes} 字节)，已中止下载。"
-                        )
-                time.sleep(0.5)
+                        raise SourceApiError(f"ffmpeg 下载 HLS 超时（超过 {self.config.source_download_timeout} 秒）")
+                    if max_allowed_bytes is not None and part_path.exists():
+                        cur_size = part_path.stat().st_size
+                        if cur_size > max_allowed_bytes:
+                            proc.kill()
+                            proc.wait(timeout=5)
+                            raise QuotaPrecheckExceededError(
+                                f"视频封装已达 {cur_size} 字节，超出今日剩余可用配额 ({max_allowed_bytes} 字节)，已中止下载。"
+                            )
+                    time.sleep(0.5)
 
-            _, stderr_text = proc.communicate()
-            if proc.returncode != 0:
-                if use_aac_bsf and "aac_adtstoasc" in (stderr_text or ""):
-                    if part_path.exists():
-                        part_path.unlink(missing_ok=True)
-                    return self._run_ffmpeg_hls(
-                        hls_url, part_path, max_allowed_bytes, extra_headers=extra_headers, use_aac_bsf=False
-                    )
-                raise SourceApiError(f"ffmpeg 合并 HLS 失败 (rc={proc.returncode}): {(stderr_text or '').strip()[:300]}")
-        except Exception:
-            if proc.poll() is None:
-                proc.kill()
                 proc.wait(timeout=5)
-            raise
+                stderr_fp.seek(0)
+                stderr_text = stderr_fp.read().decode("utf-8", errors="replace")
+                if proc.returncode != 0:
+                    if use_aac_bsf and "aac_adtstoasc" in stderr_text:
+                        if part_path.exists():
+                            part_path.unlink(missing_ok=True)
+                        return self._run_ffmpeg_hls(
+                            hls_url, part_path, max_allowed_bytes, extra_headers=extra_headers, use_aac_bsf=False
+                        )
+                    raise SourceApiError(f"ffmpeg 合并 HLS 失败 (rc={proc.returncode}): {stderr_text.strip()[-300:]}")
+            except Exception:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                raise
 
         if not part_path.is_file() or part_path.stat().st_size <= 0:
             raise SourceApiError("ffmpeg 输出 MP4 文件为空。")

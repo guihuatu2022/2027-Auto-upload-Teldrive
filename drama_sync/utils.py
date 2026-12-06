@@ -30,11 +30,13 @@ _STATUS_SUFFIX_PATTERNS = [
 _ENDED_HINTS = re.compile(r"(已完结|完结|全集|全\d+集)", re.IGNORECASE)
 _ONGOING_HINTS = re.compile(r"(连载中|更新中|连载)", re.IGNORECASE)
 
-_EP_PATTERNS = [
+_EP_EXPLICIT_PATTERNS = [
     re.compile(r"第\s*0*(\d+)\s*[集话期章节]"),
     re.compile(r"\bEP?\s*0*(\d+)\b", re.IGNORECASE),
-    re.compile(r"(?:^|[_\-\s\.])0*(\d{1,4})(?=\.[a-zA-Z0-9]+$|$)"),
 ]
+
+_EP_FALLBACK_PATTERN = re.compile(r"(?:^|[_\-\s\.])0*(\d{1,4})(?=\.[a-zA-Z0-9]+$|$)")
+_NON_EPISODE_NUMBERS = {360, 480, 540, 720, 1080, 1440, 2160, 4320}
 
 
 def now_cst(tz_name: str = "Asia/Shanghai") -> datetime:
@@ -134,7 +136,7 @@ def is_video_filename(filename: str) -> bool:
 def parse_episode_number(filename: str) -> Optional[int]:
     """从文件名或标题中提取集数编号，无法识别返回 None。"""
     stem = Path(filename).name
-    for pattern in _EP_PATTERNS:
+    for pattern in _EP_EXPLICIT_PATTERNS:
         match = pattern.search(stem)
         if match:
             try:
@@ -143,6 +145,19 @@ def parse_episode_number(filename: str) -> Optional[int]:
                     return num
             except ValueError:
                 continue
+
+    # 仅数字兜底匹配时过滤明显的年份（1900~2099）及常见分辨率数字
+    match = _EP_FALLBACK_PATTERN.search(stem)
+    if match:
+        try:
+            num = int(match.group(1))
+            if num <= 0:
+                return None
+            if 1900 <= num <= 2099 or num in _NON_EPISODE_NUMBERS:
+                return None
+            return num
+        except ValueError:
+            return None
     return None
 
 

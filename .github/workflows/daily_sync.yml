@@ -83,17 +83,29 @@ jobs:
           OPENLIST_TARGET_DIR: ${{ secrets.OPENLIST_TARGET_DIR }}
           OPENLIST_LEGACY_DIR: ${{ secrets.OPENLIST_LEGACY_DIR }}
           OPENLIST_LIST_REFRESH: ${{ secrets.OPENLIST_LIST_REFRESH }}
+          OPENLIST_REQUEST_TIMEOUT: ${{ secrets.OPENLIST_REQUEST_TIMEOUT }}
+          OPENLIST_UPLOAD_TIMEOUT: ${{ secrets.OPENLIST_UPLOAD_TIMEOUT }}
           SOURCE_API_BASE: ${{ secrets.SOURCE_API_BASE }}
           SOURCE_APP_SECRET: ${{ secrets.SOURCE_APP_SECRET }}
+          SOURCE_API_TIMEOUT: ${{ secrets.SOURCE_API_TIMEOUT }}
+          SOURCE_DOWNLOAD_TIMEOUT: ${{ secrets.SOURCE_DOWNLOAD_TIMEOUT }}
           SOURCE_API_CATALOG_PATHS: ${{ secrets.SOURCE_API_CATALOG_PATHS }}
           SOURCE_API_DETAIL_PATHS: ${{ secrets.SOURCE_API_DETAIL_PATHS }}
           SOURCE_API_PLAY_PATHS: ${{ secrets.SOURCE_API_PLAY_PATHS }}
           SOURCE_API_SEARCH_PATHS: ${{ secrets.SOURCE_API_SEARCH_PATHS }}
+          SOURCE_USE_PROXY_M3U8: ${{ secrets.SOURCE_USE_PROXY_M3U8 }}
+          SOURCE_STREAM_QUALITY: ${{ secrets.SOURCE_STREAM_QUALITY }}
           DAILY_MAX_GB: ${{ secrets.DAILY_MAX_GB }}
           DAILY_MAX_FILES: ${{ secrets.DAILY_MAX_FILES }}
           DAILY_NEW_DRAMAS_MAX: ${{ secrets.DAILY_NEW_DRAMAS_MAX }}
           LOCAL_CACHE_MAX_GB: ${{ secrets.LOCAL_CACHE_MAX_GB }}
           UPLOAD_WORKERS: ${{ secrets.UPLOAD_WORKERS }}
+          UPLOAD_DELAY_MIN: ${{ secrets.UPLOAD_DELAY_MIN }}
+          UPLOAD_DELAY_MAX: ${{ secrets.UPLOAD_DELAY_MAX }}
+          DOWNLOAD_DELAY_MIN: ${{ secrets.DOWNLOAD_DELAY_MIN }}
+          DOWNLOAD_DELAY_MAX: ${{ secrets.DOWNLOAD_DELAY_MAX }}
+          CIRCUIT_BREAKER_MAX_FAILURES: ${{ secrets.CIRCUIT_BREAKER_MAX_FAILURES }}
+          MIGRATE_AUX_FILES: ${{ secrets.MIGRATE_AUX_FILES }}
           MAIL_ENABLED: ${{ secrets.MAIL_ENABLED }}
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
           SMTP_PORT: ${{ secrets.SMTP_PORT }}
@@ -103,7 +115,10 @@ jobs:
           SMTP_FROM: ${{ secrets.SMTP_FROM }}
           SMTP_TO: ${{ secrets.SMTP_TO }}
           GIT_AUTO_PUSH: ${{ secrets.GIT_AUTO_PUSH }}
+          GIT_REMOTE: ${{ secrets.GIT_REMOTE }}
+          GIT_BRANCH: ${{ secrets.GIT_BRANCH }}
           GH_PUSH_TOKEN: ${{ secrets.GH_PUSH_TOKEN || secrets.GIT_PUSH_TOKEN }}
+          TZ_NAME: ${{ secrets.TZ_NAME }}
           GH_REPO: ${{ github.repository }}
         run: |
           PORT="${VPS_PORT:-22}"
@@ -151,63 +166,132 @@ jobs:
             fi
           REMOTE_TOOL_PREP
 
-          # 3. 在 Runner 内存序列化 .env 并通过 SSH 标准输入安全写入 VPS（不在命令行参数与日志中暴露明文）
-          python3 - <<'PYEOF' | ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "umask 077 && cat > '${VPS_PROJECT_DIR}/.env.tmp' && chmod 600 '${VPS_PROJECT_DIR}/.env.tmp' && mv '${VPS_PROJECT_DIR}/.env.tmp' '${VPS_PROJECT_DIR}/.env'"
+          # 3. 在 Runner 内存序列化配置并在 VPS 与现有 .env 增量合并（Secrets 非空覆盖，未设 Secret 时保留 VPS 手动调优值）
+          python3 - <<'PYEOF' | ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "python3 - '${VPS_PROJECT_DIR}/.env'"
+          import base64
           import json
           import os
 
-          def get_val(key, default=""):
-              val = os.environ.get(key, "").strip()
-              return val if val else default
+          def raw_secret(key):
+              return os.environ.get(key, "").strip()
 
-          smtp_user = get_val("SMTP_USER")
-          smtp_port = get_val("SMTP_PORT", "465")
-          smtp_ssl_default = "true" if smtp_port == "465" else "false"
-          mail_enabled_default = "true" if (get_val("SMTP_HOST") and smtp_user and get_val("SMTP_PASS") and get_val("SMTP_TO")) else "false"
-
-          entries = [
-              ("OPENLIST_BASE_URL", get_val("OPENLIST_BASE_URL")),
-              ("OPENLIST_TOKEN", get_val("OPENLIST_TOKEN")),
-              ("OPENLIST_USERNAME", get_val("OPENLIST_USERNAME")),
-              ("OPENLIST_PASSWORD", get_val("OPENLIST_PASSWORD")),
-              ("OPENLIST_TARGET_DIR", get_val("OPENLIST_TARGET_DIR")),
-              ("OPENLIST_LEGACY_DIR", get_val("OPENLIST_LEGACY_DIR")),
-              ("OPENLIST_LIST_REFRESH", get_val("OPENLIST_LIST_REFRESH", "true")),
-              ("SOURCE_API_BASE", get_val("SOURCE_API_BASE")),
-              ("SOURCE_APP_SECRET", get_val("SOURCE_APP_SECRET")),
-              ("SOURCE_API_CATALOG_PATHS", get_val("SOURCE_API_CATALOG_PATHS")),
-              ("SOURCE_API_DETAIL_PATHS", get_val("SOURCE_API_DETAIL_PATHS")),
-              ("SOURCE_API_PLAY_PATHS", get_val("SOURCE_API_PLAY_PATHS")),
-              ("SOURCE_API_SEARCH_PATHS", get_val("SOURCE_API_SEARCH_PATHS")),
-              ("DAILY_MAX_GB", get_val("DAILY_MAX_GB", "15")),
-              ("DAILY_MAX_FILES", get_val("DAILY_MAX_FILES", "80")),
-              ("DAILY_NEW_DRAMAS_MAX", get_val("DAILY_NEW_DRAMAS_MAX", "10")),
-              ("UPLOAD_WORKERS", get_val("UPLOAD_WORKERS", "1")),
+          keys_with_defaults = [
+              ("OPENLIST_BASE_URL", ""),
+              ("OPENLIST_TOKEN", ""),
+              ("OPENLIST_USERNAME", ""),
+              ("OPENLIST_PASSWORD", ""),
+              ("OPENLIST_TARGET_DIR", ""),
+              ("OPENLIST_LEGACY_DIR", ""),
+              ("OPENLIST_LIST_REFRESH", "true"),
+              ("OPENLIST_REQUEST_TIMEOUT", "60"),
+              ("OPENLIST_UPLOAD_TIMEOUT", "600"),
+              ("SOURCE_API_BASE", ""),
+              ("SOURCE_APP_SECRET", ""),
+              ("SOURCE_API_TIMEOUT", "25"),
+              ("SOURCE_DOWNLOAD_TIMEOUT", "300"),
+              ("SOURCE_API_CATALOG_PATHS", ""),
+              ("SOURCE_API_DETAIL_PATHS", ""),
+              ("SOURCE_API_PLAY_PATHS", ""),
+              ("SOURCE_API_SEARCH_PATHS", ""),
+              ("SOURCE_USE_PROXY_M3U8", "false"),
+              ("SOURCE_STREAM_QUALITY", "main"),
+              ("DAILY_MAX_GB", "15"),
+              ("DAILY_MAX_FILES", "80"),
+              ("DAILY_NEW_DRAMAS_MAX", "10"),
+              ("UPLOAD_WORKERS", "1"),
               ("UPLOAD_DELAY_MIN", "2.0"),
               ("UPLOAD_DELAY_MAX", "4.0"),
               ("DOWNLOAD_DELAY_MIN", "2.0"),
               ("DOWNLOAD_DELAY_MAX", "5.0"),
-              ("LOCAL_CACHE_MAX_GB", get_val("LOCAL_CACHE_MAX_GB", "30")),
+              ("LOCAL_CACHE_MAX_GB", "30"),
               ("CIRCUIT_BREAKER_MAX_FAILURES", "3"),
               ("MIGRATE_AUX_FILES", "true"),
-              ("MAIL_ENABLED", get_val("MAIL_ENABLED", mail_enabled_default)),
-              ("SMTP_HOST", get_val("SMTP_HOST")),
-              ("SMTP_PORT", smtp_port),
-              ("SMTP_USE_SSL", get_val("SMTP_USE_SSL", smtp_ssl_default)),
-              ("SMTP_USER", smtp_user),
-              ("SMTP_PASS", get_val("SMTP_PASS")),
-              ("SMTP_FROM", get_val("SMTP_FROM", smtp_user)),
-              ("SMTP_TO", get_val("SMTP_TO")),
-              ("GIT_AUTO_PUSH", get_val("GIT_AUTO_PUSH", "true")),
+              ("MAIL_ENABLED", ""),
+              ("SMTP_HOST", ""),
+              ("SMTP_PORT", "465"),
+              ("SMTP_USE_SSL", ""),
+              ("SMTP_USER", ""),
+              ("SMTP_PASS", ""),
+              ("SMTP_FROM", ""),
+              ("SMTP_TO", ""),
+              ("GIT_AUTO_PUSH", "true"),
               ("GIT_REMOTE", "origin"),
               ("GIT_BRANCH", "main"),
-              ("GIT_PUSH_TOKEN", get_val("GH_PUSH_TOKEN")),
+              ("GIT_PUSH_TOKEN", raw_secret("GH_PUSH_TOKEN")),
               ("TZ_NAME", "Asia/Shanghai"),
           ]
-          for k, v in entries:
-              print(f"{k}={json.dumps(v, ensure_ascii=False)}")
+
+          overrides = {}
+          defaults = {}
+          ordered_keys = []
+          for k, d in keys_with_defaults:
+              ordered_keys.append(k)
+              defaults[k] = d
+              val = raw_secret("GH_PUSH_TOKEN" if k == "GIT_PUSH_TOKEN" else k)
+              if val:
+                  overrides[k] = val
+
+          payload_b64 = base64.b64encode(
+              json.dumps({"ordered_keys": ordered_keys, "overrides": overrides, "defaults": defaults}, ensure_ascii=False).encode("utf-8")
+          ).decode("ascii")
+
+          remote_script = f"""import base64, json, os, sys
+          from pathlib import Path
+          env_path = Path(sys.argv[1])
+          payload = json.loads(base64.b64decode("{payload_b64}").decode("utf-8"))
+          existing = {{}}
+          extra_keys = []
+          if env_path.is_file():
+              for raw in env_path.read_text(encoding="utf-8").splitlines():
+                  line = raw.strip()
+                  if not line or line.startswith("#") or "=" not in line:
+                      continue
+                  if line.startswith("export "):
+                      line = line[7:].strip()
+                  k, v = line.split("=", 1)
+                  k, v = k.strip(), v.strip()
+                  if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+                      try:
+                          p = json.loads(v)
+                          v = p if isinstance(p, str) else v[1:-1]
+                      except Exception:
+                          v = v[1:-1]
+                  elif len(v) >= 2 and v[0] == "'" and v[-1] == "'":
+                      v = v[1:-1]
+                  elif " #" in v:
+                      v = v.split(" #", 1)[0].rstrip()
+                  existing[k] = v
+                  if k not in payload["defaults"]:
+                      extra_keys.append(k)
+          merged = {{}}
+          for k in payload["ordered_keys"]:
+              if k in payload["overrides"]:
+                  merged[k] = payload["overrides"][k]
+              elif existing.get(k, ""):
+                  merged[k] = existing[k]
+              else:
+                  merged[k] = payload["defaults"][k]
+          if not merged.get("SMTP_FROM") and merged.get("SMTP_USER"):
+              merged["SMTP_FROM"] = merged["SMTP_USER"]
+          if not merged.get("SMTP_USE_SSL"):
+              merged["SMTP_USE_SSL"] = "true" if merged.get("SMTP_PORT", "465") == "465" else "false"
+          if not merged.get("MAIL_ENABLED"):
+              ok_mail = all(merged.get(x) for x in ("SMTP_HOST", "SMTP_USER", "SMTP_PASS", "SMTP_TO"))
+              merged["MAIL_ENABLED"] = "true" if ok_mail else "false"
+          for k in extra_keys:
+              merged[k] = existing[k]
+          tmp = env_path.with_suffix(".tmp")
+          fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+          with os.fdopen(fd, "w", encoding="utf-8") as fp:
+              for k, v in merged.items():
+                  fp.write(f"{{k}}={{json.dumps(v, ensure_ascii=False)}}\\n")
+          os.chmod(tmp, 0o600)
+          os.replace(tmp, env_path)
+          """
+          import textwrap
+          print(textwrap.dedent(remote_script))
           PYEOF
-          echo "已安全同步最新环境变量至 VPS 的 .env（仅限本机 600 权限读取）。"
+          echo "已安全合并最新环境变量至 VPS 的 .env（仅限本机 600 权限读取，未设 Secret 的手动调优项已保留）。"
 
           # 4. 若配置了 GH_PUSH_TOKEN，则优先使用 GIT_ASKPASS 从 .env 读取令牌并同步/拉取 origin/main
           if [ -n "${GH_PUSH_TOKEN:-}" ]; then
@@ -266,7 +350,13 @@ jobs:
                 python3 -m venv .venv
               fi
               .venv/bin/pip install --upgrade pip >/dev/null
+            fi
+            REQ_HASH="$(sha256sum requirements.txt | awk '{print $1}')"
+            PREV_HASH="$(cat .venv/.req_sha256 2>/dev/null || true)"
+            if [ "$REQ_HASH" != "$PREV_HASH" ]; then
+              echo "检测到 requirements.txt 变更，正在更新 Python 依赖..."
               .venv/bin/pip install -r requirements.txt
+              printf '%s\n' "$REQ_HASH" > .venv/.req_sha256
             fi
           REMOTE_PREP
 
