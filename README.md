@@ -135,7 +135,7 @@ git config user.email "bot@users.noreply.github.com"
 ```bash
 .venv/bin/python3 main.py --probe-api
 ```
-若源站采用非标准路由或需要指定流清晰度/代理策略，可将探测结果或已知参数填入 `.env`（或 GitHub Secrets）中的 `SOURCE_API_CATALOG_PATHS`、`SOURCE_API_DETAIL_PATHS`、`SOURCE_API_PLAY_PATHS`、`SOURCE_API_SEARCH_PATHS`、`SOURCE_STREAM_QUALITY`（默认 `main`）、`SOURCE_USE_PROXY_M3U8`（默认 `false`）。
+若源站采用非标准路由或需要指定流清晰度/代理策略，可将探测结果或已知参数填入 `.env`（或 GitHub Secrets）中的 `SOURCE_API_CATALOG_PATHS`、`SOURCE_API_DETAIL_PATHS`、`SOURCE_API_PLAY_PATHS`、`SOURCE_API_SEARCH_PATHS`、`SOURCE_STREAM_QUALITY`（默认 `main`）、`SOURCE_USE_PROXY_M3U8`（默认 `false`）、`SOURCE_CATALOG_MAX_PAGES`（默认 `20`，第三优先级新剧不足时会自动按游标按需向后翻页）。
 
 ### 2. 执行演习测试（`--dry-run`）
 只扫描双盘、查询源站并输出今日三级任务执行计划与预计配额消耗，**不下载视频、不写入网盘、不删源文件、不生成正式归档日志**：
@@ -171,5 +171,5 @@ bash scripts/run_detached.sh status
    - **GitHub 每日归档回推参数（推荐）**：`GH_PUSH_TOKEN`（GitHub PAT，需具备该仓库读写权限，用于 VPS 自动将每日 `history/YYYY-MM-DD.md` 推回本仓库；注意 Secret 名称不能以 `GITHUB_` 开头，请命名为 `GH_PUSH_TOKEN`）
    - **配额与邮件参数（可选或建议配置）**：`DAILY_MAX_GB`（默认 `15`）、`DAILY_MAX_FILES`（默认 `80`）、`SMTP_HOST`、`SMTP_PORT`、`SMTP_USER`、`SMTP_PASS`、`SMTP_TO`
 2. 工作流触发方式：
-   - **每日定时**：北京时间每日 `03:23` 错峰自动触发，并于 `06:37` 自动兜底检查（若已完成则跳过）；
+   - **每日定时**：北京时间每日 `03:23` 错峰自动触发，并于 `11:33` 自动兜底检查（若已完成则跳过）；
    - **手动调度**：支持在 GitHub Actions 页面通过 `Run workflow` 手动选择 `sync`、`dry-run`、`test-mail`、`probe-api` 或 `status`。

@@ -2,10 +2,10 @@ name: 每日短剧双盘同步与追更
 
 on:
   schedule:
-    # 错峰触发 + 双时间点兜底：北京时间每日 03:23（UTC 19:23）主触发，06:37（UTC 22:37）兜底
-    # 若 03:23 已完成或达配额，06:37 触发会被同日防重复保护直接跳过
+    # 错峰触发 + 双时间点兜底：北京时间每日 03:23（UTC 19:23）主触发，11:33（UTC 03:33）兜底
+    # 若 03:23 已完成或达配额，11:33 触发会被同日防重复保护直接跳过
     - cron: "23 19 * * *"
-    - cron: "37 22 * * *"
+    - cron: "33 3 * * *"
   workflow_dispatch:
     inputs:
       mode:
@@ -35,7 +35,7 @@ jobs:
 
     steps:
       - name: 检出仓库代码
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: 校验必要 GitHub Secrets 配置
         env:
@@ -97,6 +97,7 @@ jobs:
           SOURCE_API_SEARCH_PATHS: ${{ secrets.SOURCE_API_SEARCH_PATHS }}
           SOURCE_USE_PROXY_M3U8: ${{ secrets.SOURCE_USE_PROXY_M3U8 }}
           SOURCE_STREAM_QUALITY: ${{ secrets.SOURCE_STREAM_QUALITY }}
+          SOURCE_CATALOG_MAX_PAGES: ${{ secrets.SOURCE_CATALOG_MAX_PAGES }}
           DAILY_MAX_GB: ${{ secrets.DAILY_MAX_GB }}
           DAILY_MAX_FILES: ${{ secrets.DAILY_MAX_FILES }}
           DAILY_NEW_DRAMAS_MAX: ${{ secrets.DAILY_NEW_DRAMAS_MAX }}
@@ -197,6 +198,7 @@ jobs:
               ("SOURCE_API_SEARCH_PATHS", ""),
               ("SOURCE_USE_PROXY_M3U8", "false"),
               ("SOURCE_STREAM_QUALITY", "main"),
+              ("SOURCE_CATALOG_MAX_PAGES", "20"),
               ("DAILY_MAX_GB", "15"),
               ("DAILY_MAX_FILES", "80"),
               ("DAILY_NEW_DRAMAS_MAX", "10"),
@@ -295,13 +297,15 @@ jobs:
           PYEOF
           echo "已安全合并最新环境变量至 VPS 的 .env（仅限本机 600 权限读取，未设 Secret 的手动调优项已保留）。"
 
-          # 4. 若配置了 GH_PUSH_TOKEN，则优先使用 GIT_ASKPASS 从 .env 读取令牌并同步/拉取 origin/main
-          if [ -n "${GH_PUSH_TOKEN:-}" ]; then
-            ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "bash -s -- '${VPS_PROJECT_DIR}'" <<'REMOTE_GIT_SYNC'
-              set -euo pipefail
-              DIR="$1"
-              cd "${DIR}"
-              TOKEN=$(python3 -c '
+          # 4. 优先通过 Git 拉取最新 origin/main（若有 GH_PUSH_TOKEN 则通过 GIT_ASKPASS 传入，公开仓库无 Token 也可匿名拉取）；失败时自动回退到 tar 覆盖同步代码
+          CODE_SYNCED=$(ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "bash -s -- '${VPS_PROJECT_DIR}'" <<'REMOTE_GIT_SYNC'
+            set -euo pipefail
+            DIR="$1"
+            cd "${DIR}"
+            if [ -d ".git/rebase-merge" ] || [ -d ".git/rebase-apply" ]; then
+              git rebase --abort >/dev/null 2>&1 || true
+            fi
+            TOKEN=$(python3 -c '
           import json
           for line in open(".env", encoding="utf-8"):
               if line.startswith("GIT_PUSH_TOKEN="):
@@ -312,30 +316,39 @@ jobs:
                       print(val.strip("\"\x27"))
                   break
           ')
-              if [ -n "${TOKEN}" ]; then
-                ASKPASS_TMP="$(mktemp /tmp/gh_askpass_XXXXXX.sh)"
-                trap 'rm -f "${ASKPASS_TMP}"' EXIT
-                printf '%s\n' '#!/usr/bin/env sh' 'case "$1" in' '  *Username*|*username*) printf "%s\n" "x-access-token" ;;' '  *) printf "%s\n" "$GH_SYNC_TOKEN_ENV" ;;' 'esac' > "${ASKPASS_TMP}"
-                chmod 700 "${ASKPASS_TMP}"
-                export GIT_ASKPASS="${ASKPASS_TMP}"
-                export GIT_TERMINAL_PROMPT=0
-                export GH_SYNC_TOKEN_ENV="${TOKEN}"
-                if git fetch origin main; then
-                  if ! git rev-parse --verify HEAD >/dev/null 2>&1; then
-                    git checkout -f -B main origin/main
-                  else
-                    git pull --ff-only origin main || git pull --rebase --autostash origin main || true
-                  fi
-                else
-                  echo "::warning::Git 拉取 origin/main 失败，将回退到 tar 方式同步代码。"
+            export GIT_TERMINAL_PROMPT=0
+            if [ -n "${TOKEN}" ]; then
+              ASKPASS_TMP="$(mktemp /tmp/gh_askpass_XXXXXX.sh)"
+              trap 'rm -f "${ASKPASS_TMP}"' EXIT
+              printf '%s\n' '#!/usr/bin/env sh' 'case "$1" in' '  *Username*|*username*) printf "%s\n" "x-access-token" ;;' '  *) printf "%s\n" "$GH_SYNC_TOKEN_ENV" ;;' 'esac' > "${ASKPASS_TMP}"
+              chmod 700 "${ASKPASS_TMP}"
+              export GIT_ASKPASS="${ASKPASS_TMP}"
+              export GH_SYNC_TOKEN_ENV="${TOKEN}"
+            fi
+            if git fetch origin main >/dev/null 2>&1; then
+              if ! git rev-parse --verify HEAD >/dev/null 2>&1; then
+                if git checkout -f -B main origin/main >/dev/null 2>&1; then
+                  echo "yes"
+                  exit 0
                 fi
+              else
+                if git pull --ff-only origin main >/dev/null 2>&1; then
+                  echo "yes"
+                  exit 0
+                fi
+                if git pull --rebase --autostash origin main >/dev/null 2>&1; then
+                  echo "yes"
+                  exit 0
+                fi
+                git rebase --abort >/dev/null 2>&1 || true
               fi
+            fi
+            echo "no"
           REMOTE_GIT_SYNC
-          fi
+          )
 
-          HAS_GIT=$(ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "test -d '${VPS_PROJECT_DIR}/.git' && git -C '${VPS_PROJECT_DIR}' rev-parse --verify HEAD >/dev/null 2>&1 && echo yes || echo no")
-          if [ "$HAS_GIT" = "no" ]; then
-            echo "正在同步最新程序代码到 ${VPS_PROJECT_DIR}..."
+          if [ "$CODE_SYNCED" != "yes" ]; then
+            echo "::warning::Git 拉取 origin/main 未成功或存在分歧，将使用 tar 方式同步最新程序代码到 ${VPS_PROJECT_DIR}..."
             tar --exclude='.git' --exclude='.env' --exclude='state' --exclude='logs' --exclude='run' --exclude='tmp_downloads' --exclude='history' -cf - . \
               | ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "tar -xf - -C '${VPS_PROJECT_DIR}'"
           fi
@@ -395,10 +408,15 @@ jobs:
           fi
 
           set +e
-          ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "cd '${VPS_PROJECT_DIR}' && bash scripts/run_detached.sh start ${EXTRA_ARG}"
+          START_OUT=$(ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "cd '${VPS_PROJECT_DIR}' && bash scripts/run_detached.sh start ${EXTRA_ARG}" 2>&1)
           RC=$?
           set -e
+          echo "$START_OUT"
           if [ $RC -ne 0 ]; then
+            if echo "$START_OUT" | grep -qE "^STATE=(circuit_broken|error|finished_early)"; then
+              echo "::error::VPS 同步任务启动失败或提前异常退出 (exit=${RC})，请检查上方日志。"
+              exit 1
+            fi
             echo "::warning::触发阶段 SSH 连接发生抖动或中断 (exit=${RC})，将进入状态查询与容错重试阶段（若 VPS 任务已拉起，不会重复启动也不会中断运行）。"
           fi
 
@@ -441,12 +459,12 @@ jobs:
             elif echo "$OUT" | grep -qE "^STATE=(completed|quota_reached)"; then
               echo "VPS 任务已安全收工。"
               exit 0
-            elif echo "$OUT" | grep -qE "^STATE=(circuit_broken|error)"; then
+            elif echo "$OUT" | grep -qE "^STATE=(circuit_broken|error|finished_early)"; then
               echo "::error::VPS 任务触发熔断或异常中断，请检查战报邮件与 VPS 本地日志。"
               exit 1
             else
-              echo "当前状态: $(echo "$OUT" | head -n 1)"
-              exit 0
+              echo "::error::未检测到运行中的任务或状态异常（如配置校验失败/进程早退）: $(echo "$OUT" | head -n 1)"
+              exit 1
             fi
           done
 

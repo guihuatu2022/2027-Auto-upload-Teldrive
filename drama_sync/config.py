@@ -111,6 +111,7 @@ class AppConfig:
     source_search_paths: List[str] = field(default_factory=list)
     source_use_proxy_m3u8: bool = False
     source_stream_quality: str = "main"
+    source_catalog_max_pages: int = 20
 
     # Quotas & Rate Limits
     daily_max_gb: float = 15.0
@@ -166,6 +167,10 @@ class AppConfig:
     @property
     def api_profile_path(self) -> Path:
         return self.state_dir / "api_profile.json"
+
+    @property
+    def sync_state_path(self) -> Path:
+        return self.state_dir / "sync_state.json"
 
     @property
     def lock_file_path(self) -> Path:
@@ -262,6 +267,7 @@ def load_config(project_root: Optional[Path] = None, env_file: Optional[Path] = 
         source_search_paths=_env_csv("SOURCE_API_SEARCH_PATHS"),
         source_use_proxy_m3u8=_env_bool("SOURCE_USE_PROXY_M3U8", False),
         source_stream_quality=_env_str("SOURCE_STREAM_QUALITY", "main") or "main",
+        source_catalog_max_pages=max(1, _env_int("SOURCE_CATALOG_MAX_PAGES", 20)),
         daily_max_gb=_env_float("DAILY_MAX_GB", 15.0),
         daily_max_files=_env_int("DAILY_MAX_FILES", 80),
         daily_new_dramas_max=_env_int("DAILY_NEW_DRAMAS_MAX", 10),

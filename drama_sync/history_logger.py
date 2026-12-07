@@ -113,8 +113,11 @@ def render_daily_history_markdown(
         lines.append("| :--- | :--- | :---: | :---: |")
         for title, info in sorted(legacy_migrated.items()):
             eps = info.get("episodes") or []
+            extras = info.get("extra_files") or []
+            range_label = format_episode_ranges(eps) if eps else (f"其他视频 {len(extras)} 个" if extras else "无")
+            count_label = len(eps) if eps else len(extras)
             lines.append(
-                f"| {title} | {format_episode_ranges(eps)} | {len(eps)} | {format_bytes(int(info.get('bytes') or 0))} |"
+                f"| {title} | {range_label} | {count_label} | {format_bytes(int(info.get('bytes') or 0))} |"
             )
     elif colocated_migrated_eps > 0:
         lines.append(

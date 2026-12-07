@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import shutil
 import time
@@ -705,31 +706,136 @@ class SyncEngine:
             elif extra_name and extra_name not in bucket["extra_files"]:
                 bucket["extra_files"].append(extra_name)
 
+    def _load_sync_state(self) -> Dict[str, Any]:
+        path = self.config.sync_state_path
+        default_state: Dict[str, Any] = {"pending_dramas": {}, "tier3_cursor_page": 1}
+        if not path.is_file():
+            return default_state
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                pending = loaded.get("pending_dramas")
+                cursor = loaded.get("tier3_cursor_page")
+                return {
+                    "pending_dramas": dict(pending) if isinstance(pending, dict) else {},
+                    "tier3_cursor_page": max(1, int(cursor)) if isinstance(cursor, int) and cursor >= 1 else 1,
+                }
+        except Exception:
+            pass
+        return default_state
+
+    def _save_sync_state(self, state: Dict[str, Any]) -> None:
+        path = self.config.sync_state_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.with_suffix(".tmp")
+        tmp_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp_path.replace(path)
+
+    def _mark_pending_drama(
+        self,
+        sync_state: Dict[str, Any],
+        drama: SourceDrama,
+    ) -> None:
+        mkey = drama.match_key or drama_match_key(drama.canonical_title)
+        if not mkey:
+            return
+        pending = sync_state.setdefault("pending_dramas", {})
+        total_eps = max(int(drama.total_episodes or 0), len(drama.episodes))
+        pending[mkey] = {
+            "title": drama.canonical_title,
+            "drama_id": str(drama.drama_id or ""),
+            "total_episodes": total_eps,
+            "miss_count": 0,
+            "updated_at": format_dt(now_cst(self.config.tz_name)),
+        }
+
+    @staticmethod
+    def _clear_pending_drama(sync_state: Dict[str, Any], mkey: str) -> None:
+        pending = sync_state.get("pending_dramas")
+        if isinstance(pending, dict):
+            pending.pop(mkey, None)
+
+    def _lookup_missing_tier1_source(
+        self,
+        local_drama: ManifestDrama,
+        pending_info: Optional[Dict[str, Any]],
+    ) -> Optional[SourceDrama]:
+        """对未出现在目录前 N 页中的目标盘连载剧或待续传剧进行精确反查。"""
+        assert self.source_api is not None
+        if pending_info and pending_info.get("drama_id"):
+            stub = SourceDrama(
+                drama_id=str(pending_info["drama_id"]),
+                raw_title=local_drama.canonical_title,
+                canonical_title=local_drama.canonical_title,
+                match_key=local_drama.match_key,
+                total_episodes=int(pending_info.get("total_episodes") or 0),
+            )
+            try:
+                detailed = self.source_api.fetch_drama_detail(stub)
+                if detailed.episodes:
+                    return detailed
+            except SourceRateLimitError:
+                raise
+            except SourceApiError as exc:
+                self.logger.warning(
+                    "按 ID 反查待续传剧《%s》详情失败，回退关键词搜索: %s",
+                    local_drama.canonical_title,
+                    exc,
+                )
+
+        try:
+            return self.source_api.search_drama(local_drama.canonical_title)
+        except SourceRateLimitError:
+            raise
+        except SourceApiError as exc:
+            self.logger.warning("反查长尾剧《%s》失败（本次跳过）: %s", local_drama.canonical_title, exc)
+            return None
+
     def _find_tier1_candidates(
         self,
         snapshot: InventorySnapshot,
         source_catalog: List[SourceDrama],
+        pending_dramas: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> List[Tuple[ManifestDrama, SourceDrama, List[SourceEpisode]]]:
         """识别本地已有但源站更新了新集数（或由连载中变为已完结）的短剧。"""
         catalog_by_key = {d.match_key: d for d in source_catalog}
+        pending_map = pending_dramas if pending_dramas is not None else {}
         candidates: List[Tuple[ManifestDrama, SourceDrama, List[SourceEpisode]]] = []
         assert self.source_api is not None
 
         for mkey, local_drama in snapshot.dramas.items():
             src = catalog_by_key.get(mkey)
-            if not src:
-                continue
-            tel_ended_ok = local_drama.teldrive is None or local_drama.teldrive.folder_name.endswith("[已完结]")
-            local_eps_precheck = local_drama.all_episode_nums
-            has_all_episodes = (
-                src.total_episodes > 0
-                and len(local_eps_precheck) >= src.total_episodes
-                and set(range(1, src.total_episodes + 1)).issubset(local_eps_precheck)
-            )
-            if local_drama.is_ended is True and tel_ended_ok and has_all_episodes:
+            pending_info = pending_map.get(mkey)
+            is_teldrive_ongoing = local_drama.teldrive is not None and local_drama.teldrive.is_ended is False
+
+            if src is not None:
+                tel_ended_ok = local_drama.teldrive is None or local_drama.teldrive.folder_name.endswith("[已完结]")
+                local_eps_precheck = local_drama.all_episode_nums
+                has_all_episodes = (
+                    src.total_episodes > 0
+                    and len(local_eps_precheck) >= src.total_episodes
+                    and set(range(1, src.total_episodes + 1)).issubset(local_eps_precheck)
+                )
+                if local_drama.is_ended is True and tel_ended_ok and has_all_episodes:
+                    pending_map.pop(mkey, None)
+                    continue
+                detailed = self.source_api.fetch_drama_detail(src)
+            elif pending_info is not None or is_teldrive_ongoing:
+                detailed_opt = self._lookup_missing_tier1_source(local_drama, pending_info)
+                if detailed_opt is None:
+                    if pending_info is not None:
+                        misses = int(pending_info.get("miss_count") or 0) + 1
+                        pending_info["miss_count"] = misses
+                        if misses >= 7:
+                            pending_map.pop(mkey, None)
+                    continue
+                detailed = detailed_opt
+            else:
                 continue
 
-            detailed = self.source_api.fetch_drama_detail(src)
+            if pending_info is not None:
+                pending_info["miss_count"] = 0
+
             local_eps = local_drama.all_episode_nums
             missing_eps = [ep for ep in detailed.episodes if ep.episode_num not in local_eps]
             missing_eps.sort(key=lambda e: e.episode_num)
@@ -740,8 +846,85 @@ class SyncEngine:
             )
             if missing_eps or status_turned_ended:
                 candidates.append((local_drama, detailed, missing_eps))
+            elif mkey in pending_map:
+                pending_map.pop(mkey, None)
 
         return candidates
+
+    def _collect_tier3_candidates(
+        self,
+        snapshot: InventorySnapshot,
+        source_catalog: List[SourceDrama],
+        catalog_reached_end: bool,
+        catalog_last_page: int,
+        sync_state: Dict[str, Any],
+        dry_run: bool = False,
+    ) -> Tuple[List[Tuple[SourceDrama, int]], int]:
+        """筛选第三优先级未收录新剧候选；若前 N 页不足，按游标按需向后翻页消化大库。"""
+        limit = self.config.daily_new_dramas_max
+        seen_keys: Set[str] = set()
+        candidates: List[Tuple[SourceDrama, int]] = []
+
+        for d in source_catalog:
+            k = d.match_key or drama_match_key(d.canonical_title)
+            if k in seen_keys:
+                continue
+            seen_keys.add(k)
+            if not snapshot.has_drama(k):
+                candidates.append((d, 0))
+                if len(candidates) >= limit:
+                    return candidates, int(sync_state.get("tier3_cursor_page") or 1)
+
+        if catalog_reached_end or not self.source_api:
+            return candidates, int(sync_state.get("tier3_cursor_page") or 1)
+
+        min_deep_page = max(1, catalog_last_page + 1)
+        next_cursor = max(min_deep_page, int(sync_state.get("tier3_cursor_page") or min_deep_page))
+        max_extra_pages = max(20, self.config.source_catalog_max_pages)
+        wrapped_once = False
+        pages_scanned = 0
+
+        while len(candidates) < limit and pages_scanned < max_extra_pages:
+            page = next_cursor
+            pages_scanned += 1
+            try:
+                page_dramas, page_end, _ = self.source_api.fetch_catalog_window(start_page=page, max_pages=1)
+            except SourceRateLimitError:
+                raise
+            except SourceApiError as exc:
+                self.logger.warning("第三优先级向后翻页 (page=%d) 异常，本次停止深翻: %s", page, exc)
+                break
+
+            page_unowned: List[SourceDrama] = []
+            for d in page_dramas:
+                k = d.match_key or drama_match_key(d.canonical_title)
+                if k in seen_keys:
+                    continue
+                seen_keys.add(k)
+                if not snapshot.has_drama(k):
+                    page_unowned.append(d)
+
+            take_count = min(len(page_unowned), limit - len(candidates))
+            for d in page_unowned[:take_count]:
+                candidates.append((d, page))
+
+            if page_end:
+                if not wrapped_once and page > min_deep_page:
+                    wrapped_once = True
+                    next_cursor = min_deep_page
+                    continue
+                next_cursor = 1
+                break
+
+            if take_count < len(page_unowned) or len(candidates) >= limit:
+                # 当前页仍有剩余未入选候选，或刚好凑满且可能中断，保留在当前页游标以便下次续扫
+                next_cursor = page if take_count < len(page_unowned) else (page + 1)
+                break
+            next_cursor = page + 1
+
+        if not dry_run:
+            sync_state["tier3_cursor_page"] = next_cursor
+        return candidates, next_cursor
 
     def execute(self, dry_run: bool = False) -> RunExecutionResult:
         """执行完整同步或演习计划。"""
@@ -772,6 +955,7 @@ class SyncEngine:
 
         created_folders: Dict[str, str] = {}
         snapshot: Optional[InventorySnapshot] = None
+        sync_state: Dict[str, Any] = self._load_sync_state()
 
         try:
             # 0. 双盘联合盘点
@@ -789,6 +973,8 @@ class SyncEngine:
 
             # 1. 探测与获取源站目录
             source_catalog: List[SourceDrama] = []
+            catalog_reached_end = True
+            catalog_last_page = 0
             if self.source_api:
                 try:
                     if self.source_api.has_cached_routes():
@@ -807,8 +993,14 @@ class SyncEngine:
                             probe.get("catalog_path") or "未命中",
                             probe.get("detail_path") or "未命中",
                         )
-                    source_catalog = self.source_api.fetch_catalog()
-                    self.logger.info("源站目录拉取完成，共获取 %d 部短剧候选。", len(source_catalog))
+                    source_catalog, catalog_reached_end, catalog_last_page = self.source_api.fetch_catalog_window(
+                        start_page=1
+                    )
+                    self.logger.info(
+                        "源站目录拉取完成（第 1~%d 页），共获取 %d 部短剧候选。",
+                        max(1, catalog_last_page),
+                        len(source_catalog),
+                    )
                 except SourceRateLimitError:
                     raise
                 except SourceApiError as exc:
@@ -817,7 +1009,18 @@ class SyncEngine:
                     self.logger.warning(warn)
 
             if dry_run:
-                self._build_dry_run_plan(snapshot, source_catalog, result)
+                dry_state = {
+                    "pending_dramas": {k: dict(v) for k, v in sync_state["pending_dramas"].items()},
+                    "tier3_cursor_page": sync_state["tier3_cursor_page"],
+                }
+                self._build_dry_run_plan(
+                    snapshot,
+                    source_catalog,
+                    result,
+                    catalog_reached_end=catalog_reached_end,
+                    catalog_last_page=catalog_last_page,
+                    sync_state=dry_state,
+                )
                 result.teldrive_dramas_after = snapshot.teldrive_drama_count
                 result.teldrive_videos_after = snapshot.teldrive_episode_count
                 result.legacy_dramas_after = snapshot.legacy_drama_count
@@ -841,12 +1044,22 @@ class SyncEngine:
                 self.config.status_file_path,
                 {"state": "running", "started_at": started_at, "phase": "第一优先级：连载追更与合拢"},
             )
-            tier1_list = self._find_tier1_candidates(snapshot, source_catalog) if self.source_api else []
+            tier1_list = (
+                self._find_tier1_candidates(
+                    snapshot,
+                    source_catalog,
+                    pending_dramas=sync_state["pending_dramas"],
+                )
+                if self.source_api
+                else []
+            )
             self.logger.info("第一优先级识别到 %d 部需追更或同步完结状态的连载剧。", len(tier1_list))
 
             for local_drama, src_drama, missing_eps in tier1_list:
                 official_title = src_drama.canonical_title or local_drama.canonical_title
                 is_ended = src_drama.is_ended if src_drama.is_ended is not None else local_drama.is_ended
+                if missing_eps:
+                    self._mark_pending_drama(sync_state, src_drama)
                 target_folder = self._resolve_target_folder(
                     official_title,
                     local_drama.teldrive,
@@ -906,7 +1119,8 @@ class SyncEngine:
                         snapshot=snapshot,
                     )
                     self._try_remove_empty_legacy_folder(local_drama.legacy)
-                    local_drama.legacy = None
+                    if local_drama.legacy.video_count == 0 and not local_drama.legacy.aux_files:
+                        local_drama.legacy = None
 
                 # 下载并上传缺失的新集数
                 for ep in missing_eps:
@@ -918,6 +1132,10 @@ class SyncEngine:
                         result=result,
                         snapshot=snapshot,
                     )
+
+                self._clear_pending_drama(sync_state, local_drama.match_key or drama_match_key(official_title))
+                if src_drama.match_key:
+                    self._clear_pending_drama(sync_state, src_drama.match_key)
 
                 # 追更或状态变完结后同步补齐 poster.jpg（如有缺失）并刷新卡片式 README.md
                 total_eps_after = max(
@@ -1051,66 +1269,90 @@ class SyncEngine:
             if not ok:
                 raise QuotaExceededStop(reason)
 
-            if self.source_api and source_catalog:
-                new_candidates = [
-                    d for d in source_catalog if not snapshot.has_drama(d.match_key or d.canonical_title)
-                ][: self.config.daily_new_dramas_max]
+            if self.source_api and (source_catalog or not catalog_reached_end):
+                new_candidates_with_pages, next_cursor = self._collect_tier3_candidates(
+                    snapshot=snapshot,
+                    source_catalog=source_catalog,
+                    catalog_reached_end=catalog_reached_end,
+                    catalog_last_page=catalog_last_page,
+                    sync_state=sync_state,
+                    dry_run=False,
+                )
                 self.logger.info(
-                    "一、二优先级已全部完成，今日尚余 %.2f GB / %d 集额度；筛选出 %d 部未收录新剧候选（上限 %d 部）。",
+                    "一、二优先级已全部完成，今日尚余 %.2f GB / %d 集额度；筛选出 %d 部未收录新剧候选（上限 %d 部，下次深翻游标第 %d 页）。",
                     bytes_to_gb(self.quota.remaining_bytes),
                     self.quota.remaining_files,
-                    len(new_candidates),
+                    len(new_candidates_with_pages),
                     self.config.daily_new_dramas_max,
+                    next_cursor,
                 )
 
-                for src_drama in new_candidates:
-                    detailed = self.source_api.fetch_drama_detail(src_drama)
-                    if not detailed.episodes:
-                        continue
-                    target_folder = self._resolve_target_folder(
-                        detailed.canonical_title,
-                        None,
-                        detailed.is_ended,
-                        created_folders,
-                        default_ended=False,
-                        create_remote=False,
-                    )
-                    folder_created = False
-                    metadata_synced = False
-
-                    def _ensure_new_drama_folder(
-                        _folder: str = target_folder,
-                        _mkey: str = drama_match_key(detailed.canonical_title),
-                    ) -> None:
-                        nonlocal folder_created
-                        if not folder_created:
-                            self.openlist.mkdir(_folder)
-                            created_folders[_mkey] = _folder
-                            folder_created = True
-
-                    for ep in sorted(detailed.episodes, key=lambda e: e.episode_num):
-                        uploaded = self._download_and_upload_source_episode(
-                            drama=detailed,
-                            ep=ep,
-                            target_folder=target_folder,
-                            tier="new",
-                            result=result,
-                            snapshot=snapshot,
-                            before_upload=_ensure_new_drama_folder,
+                for cand_idx, (src_drama, cand_page) in enumerate(new_candidates_with_pages):
+                    try:
+                        detailed = self.source_api.fetch_drama_detail(src_drama)
+                        if not detailed.episodes:
+                            continue
+                        target_folder = self._resolve_target_folder(
+                            detailed.canonical_title,
+                            None,
+                            detailed.is_ended,
+                            created_folders,
+                            default_ended=False,
+                            create_remote=False,
                         )
-                        if uploaded and not metadata_synced:
-                            self._sync_drama_metadata(
-                                title=detailed.canonical_title,
-                                src_drama=detailed,
+                        folder_created = False
+                        metadata_synced = False
+                        pending_marked = False
+
+                        def _ensure_new_drama_folder(
+                            _folder: str = target_folder,
+                            _mkey: str = drama_match_key(detailed.canonical_title),
+                        ) -> None:
+                            nonlocal folder_created
+                            if not folder_created:
+                                self.openlist.mkdir(_folder)
+                                created_folders[_mkey] = _folder
+                                folder_created = True
+
+                        for ep in sorted(detailed.episodes, key=lambda e: e.episode_num):
+                            uploaded = self._download_and_upload_source_episode(
+                                drama=detailed,
+                                ep=ep,
                                 target_folder=target_folder,
-                                total_episodes=detailed.total_episodes or len(detailed.episodes),
-                                is_ended=detailed.is_ended,
                                 tier="new",
                                 result=result,
-                                refresh_readme=True,
-                                default_ended=False,
+                                snapshot=snapshot,
+                                before_upload=_ensure_new_drama_folder,
                             )
-                            metadata_synced = True
+                            if uploaded and not pending_marked:
+                                self._mark_pending_drama(sync_state, detailed)
+                                pending_marked = True
+                            if uploaded and not metadata_synced:
+                                self._sync_drama_metadata(
+                                    title=detailed.canonical_title,
+                                    src_drama=detailed,
+                                    target_folder=target_folder,
+                                    total_episodes=detailed.total_episodes or len(detailed.episodes),
+                                    is_ended=detailed.is_ended,
+                                    tier="new",
+                                    result=result,
+                                    refresh_readme=True,
+                                    default_ended=False,
+                                )
+                                metadata_synced = True
+
+                        if pending_marked:
+                            self._clear_pending_drama(
+                                sync_state,
+                                detailed.match_key or drama_match_key(detailed.canonical_title),
+                            )
+                    except QuotaExceededStop:
+                        remaining_deep = [p for _, p in new_candidates_with_pages[cand_idx:] if p > 0]
+                        if remaining_deep:
+                            resume_page = min(remaining_deep)
+                            cur = int(sync_state.get("tier3_cursor_page") or resume_page)
+                            sync_state["tier3_cursor_page"] = resume_page if cur == 1 else min(cur, resume_page)
+                        raise
             else:
                 self.logger.info("无可用源站新剧目录，跳过第三优先级。")
 
@@ -1140,6 +1382,7 @@ class SyncEngine:
             result.duration_sec = time.monotonic() - start_ts
 
             if not dry_run:
+                self._save_sync_state(sync_state)
                 write_run_status(
                     self.config.status_file_path,
                     {"state": "running", "started_at": started_at, "phase": "更新库存总账与准备发送战报"},
@@ -1196,11 +1439,15 @@ class SyncEngine:
         snapshot: InventorySnapshot,
         source_catalog: List[SourceDrama],
         result: RunExecutionResult,
+        catalog_reached_end: bool = True,
+        catalog_last_page: int = 0,
+        sync_state: Optional[Dict[str, Any]] = None,
     ) -> None:
         """在 --dry-run 模式下推演三级任务计划与预计配额消耗。"""
         rem_bytes = self.quota.remaining_bytes
         rem_files = self.quota.remaining_files
         lines: List[str] = []
+        state_copy = sync_state or {"pending_dramas": {}, "tier3_cursor_page": 1}
 
         lines.append(
             f"今日剩余配额基线: {bytes_to_gb(rem_bytes):.2f} / {self.config.daily_max_gb:.2f} GB, "
@@ -1208,7 +1455,15 @@ class SyncEngine:
         )
 
         # Tier 1 计划
-        tier1_list = self._find_tier1_candidates(snapshot, source_catalog) if (self.source_api and source_catalog) else []
+        tier1_list = (
+            self._find_tier1_candidates(
+                snapshot,
+                source_catalog,
+                pending_dramas=state_copy.get("pending_dramas"),
+            )
+            if self.source_api
+            else []
+        )
         lines.append(f"【第一优先级：连载追更与顺带合拢】共命中 {len(tier1_list)} 部剧")
         for local_drama, src_drama, missing_eps in tier1_list:
             colocated_eps = sorted(local_drama.legacy.episodes.keys()) if local_drama.legacy else []
@@ -1297,9 +1552,15 @@ class SyncEngine:
         if not all_legacy_cleared:
             lines.append("【第三优先级：每日新剧补齐】预计今日配额将由前两级任务消耗完毕（老存货尚未搬空），暂不触发新剧下载。")
         else:
-            new_candidates = [
-                d for d in source_catalog if not snapshot.has_drama(d.match_key or d.canonical_title)
-            ][: self.config.daily_new_dramas_max]
+            new_candidates_with_pages, _ = self._collect_tier3_candidates(
+                snapshot=snapshot,
+                source_catalog=source_catalog,
+                catalog_reached_end=catalog_reached_end,
+                catalog_last_page=catalog_last_page,
+                sync_state=state_copy,
+                dry_run=True,
+            )
+            new_candidates = [d for d, _ in new_candidates_with_pages]
             lines.append(
                 f"【第三优先级：每日新剧补齐】一二优先级后预计余量 {bytes_to_gb(rem_bytes):.2f} GB / {rem_files} 集，"
                 f"候选未收录新剧 {len(new_candidates)} 部（均已避开双盘已有剧目）："

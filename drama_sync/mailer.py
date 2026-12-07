@@ -78,7 +78,10 @@ def render_html_report(config: AppConfig, result: RunExecutionResult) -> str:
     legacy_rows: List[List[str]] = []
     for title, info in sorted(result.legacy_migrated.items()):
         eps = info.get("episodes") or []
-        legacy_rows.append([title, format_episode_ranges(eps), f"{len(eps)} 集", format_bytes(int(info.get("bytes") or 0))])
+        extras = info.get("extra_files") or []
+        range_label = format_episode_ranges(eps) if eps else (f"其他视频 {len(extras)} 个" if extras else "无")
+        count_label = len(eps) if eps else len(extras)
+        legacy_rows.append([title, range_label, f"{count_label} 集", format_bytes(int(info.get("bytes") or 0))])
 
     colocated_migrated_eps = sum(len(v.get("migrated_episodes") or []) for v in result.updated_dramas.values())
     tier1_new_eps = sum(len(v.get("new_episodes") or []) for v in result.updated_dramas.values())

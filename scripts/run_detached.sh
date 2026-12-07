@@ -41,14 +41,47 @@ is_lock_held() {
   return 1
 }
 
+read_tz_name() {
+  "$PYTHON_BIN" - "$PROJECT_ROOT/.env" <<'PYEOF'
+import json, os, sys
+from pathlib import Path
+
+tz = os.environ.get("TZ_NAME", "").strip()
+env_path = Path(sys.argv[1])
+if not tz and env_path.is_file():
+    for raw in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        k, v = line.split("=", 1)
+        if k.strip() == "TZ_NAME":
+            v = v.strip()
+            if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+                try:
+                    p = json.loads(v)
+                    v = p if isinstance(p, str) else v[1:-1]
+                except Exception:
+                    v = v[1:-1]
+            elif len(v) >= 2 and v[0] == "'" and v[-1] == "'":
+                v = v[1:-1]
+            tz = v.strip()
+            break
+print(tz or "Asia/Shanghai")
+PYEOF
+}
+
+TZ_NAME="$(read_tz_name)"
+
 read_today_quota_status() {
-  "$PYTHON_BIN" - "$QUOTA_FILE" <<'PYEOF'
+  "$PYTHON_BIN" - "$QUOTA_FILE" "$TZ_NAME" <<'PYEOF'
 import json, sys
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-path = sys.argv[1]
-today = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d")
+path, tz_name = sys.argv[1], sys.argv[2]
+today = datetime.now(ZoneInfo(tz_name)).strftime("%Y-%m-%d")
 try:
     with open(path, "r", encoding="utf-8") as f:
         data = json.load(f)
@@ -60,13 +93,13 @@ PYEOF
 }
 
 read_effective_status() {
-  "$PYTHON_BIN" - "$QUOTA_FILE" "$STATUS_FILE" <<'PYEOF'
+  "$PYTHON_BIN" - "$QUOTA_FILE" "$STATUS_FILE" "$TZ_NAME" <<'PYEOF'
 import json, sys
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-quota_path, status_path = sys.argv[1], sys.argv[2]
-today = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d")
+quota_path, status_path, tz_name = sys.argv[1], sys.argv[2], sys.argv[3]
+today = datetime.now(ZoneInfo(tz_name)).strftime("%Y-%m-%d")
 terminal = {"completed", "quota_reached", "circuit_broken", "error"}
 
 quota_status = "idle"
@@ -147,7 +180,7 @@ case "$ACTION" in
 
     cleanup_old_detached_logs
 
-    TODAY_CST="$(TZ=Asia/Shanghai date +%F)"
+    TODAY_CST="$(TZ="$TZ_NAME" date +%F)"
     NOHUP_LOG="$PROJECT_ROOT/logs/detached_${TODAY_CST}.log"
 
     setsid nohup "$PYTHON_BIN" "$PROJECT_ROOT/main.py" "$@" >> "$NOHUP_LOG" 2>&1 < /dev/null &
@@ -159,13 +192,26 @@ case "$ACTION" in
       echo "STATE=running"
       echo "[已脱离会话启动] PID=${CHILD_PID}，日志输出至 ${NOHUP_LOG}"
     else
-      echo "STATE=finished_early"
-      echo "[启动后快速结束] 请查看状态或日志 ${NOHUP_LOG}"
+      EFFECTIVE_STATUS="$(read_effective_status)"
+      if [[ "$EFFECTIVE_STATUS" == "completed" || "$EFFECTIVE_STATUS" == "quota_reached" ]]; then
+        echo "STATE=${EFFECTIVE_STATUS}"
+        echo "[启动后快速收工] 状态=${EFFECTIVE_STATUS}，日志输出至 ${NOHUP_LOG}"
+      elif [[ "$EFFECTIVE_STATUS" == "circuit_broken" || "$EFFECTIVE_STATUS" == "error" ]]; then
+        echo "STATE=${EFFECTIVE_STATUS}"
+        echo "[启动后异常退出] 状态=${EFFECTIVE_STATUS}，请查看日志 ${NOHUP_LOG}"
+        tail -n 30 "$NOHUP_LOG" 2>/dev/null || true
+        exit 1
+      else
+        echo "STATE=finished_early"
+        echo "[启动失败/早退] 进程在初始化完成前退出 (effective=${EFFECTIVE_STATUS})，日志 ${NOHUP_LOG} 最后 30 行："
+        tail -n 30 "$NOHUP_LOG" 2>/dev/null || true
+        exit 1
+      fi
     fi
     ;;
 
   status)
-    TODAY_CST="$(TZ=Asia/Shanghai date +%F)"
+    TODAY_CST="$(TZ="$TZ_NAME" date +%F)"
     SYNC_LOG="$(resolve_latest_sync_log "$TODAY_CST")"
     if is_lock_held; then
       RUNNING_PID="$(cat "$PID_FILE" 2>/dev/null || echo 'unknown')"

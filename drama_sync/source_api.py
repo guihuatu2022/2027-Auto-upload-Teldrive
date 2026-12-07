@@ -628,8 +628,12 @@ class SourceApiClient:
             "skipped_probe": True,
         }
 
-    def fetch_catalog(self, max_pages: int = 20) -> List[SourceDrama]:
-        """获取源站短剧目录（使用 page 分页与 data.pagination 自动判断下一页）。"""
+    def fetch_catalog_window(
+        self,
+        start_page: int = 1,
+        max_pages: Optional[int] = None,
+    ) -> Tuple[List[SourceDrama], bool, int]:
+        """按页码窗口获取源站短剧目录，返回 (剧目列表, 是否已翻到末尾, 实际拉取的最后页码)。"""
         from_config = bool(self.config.source_catalog_paths)
         catalog_path = (
             self.config.source_catalog_paths[0]
@@ -644,14 +648,21 @@ class SourceApiClient:
                 "未能在 SOURCE_API_BASE 探测到可用的目录接口 (/api/*)，请在 .env 中配置 SOURCE_API_CATALOG_PATHS。"
             )
 
+        begin_page = max(1, int(start_page))
+        page_limit = max(1, int(max_pages if max_pages is not None else self.config.source_catalog_max_pages))
+        end_page = begin_page + page_limit - 1
+
         dramas_by_key: Dict[str, SourceDrama] = {}
-        for page in range(1, max_pages + 1):
+        reached_end = False
+        last_page = begin_page - 1
+
+        for page in range(begin_page, end_page + 1):
             try:
                 status, data, _ = self._get_json(catalog_path, params={"page": page})
             except SourceRateLimitError:
                 raise
             except SourceApiError:
-                if page == 1 and not from_config and self.profile.get("catalog_path"):
+                if page == begin_page and begin_page == 1 and not from_config and self.profile.get("catalog_path"):
                     # 缓存的目录路由失效时自愈重探一次
                     self.profile.pop("catalog_path", None)
                     probe = self.probe_endpoints()
@@ -664,7 +675,7 @@ class SourceApiClient:
                 else:
                     raise
             if status != 200 or data is None:
-                if page == 1 and not from_config and self.profile.get("catalog_path"):
+                if page == begin_page and begin_page == 1 and not from_config and self.profile.get("catalog_path"):
                     self.profile.pop("catalog_path", None)
                     probe = self.probe_endpoints()
                     new_path = probe.get("catalog_path")
@@ -672,21 +683,32 @@ class SourceApiClient:
                         catalog_path = new_path
                         status, data, _ = self._get_json(catalog_path, params={"page": page})
                         if status != 200 or data is None:
+                            reached_end = True
                             break
                     else:
+                        reached_end = True
                         break
                 else:
+                    reached_end = True
                     break
+            last_page = page
             items, _, has_more = _extract_list_and_total(data)
             if not items:
+                reached_end = True
                 break
             for item in items:
                 drama = self._normalize_drama(item)
                 if drama and drama.match_key not in dramas_by_key:
                     dramas_by_key[drama.match_key] = drama
             if not has_more:
+                reached_end = True
                 break
-        return list(dramas_by_key.values())
+        return list(dramas_by_key.values()), reached_end, last_page
+
+    def fetch_catalog(self, max_pages: Optional[int] = None) -> List[SourceDrama]:
+        """获取源站短剧目录（默认最多拉取配置页数，支持分页与 data.pagination 自动判断下一页）。"""
+        dramas, _, _ = self.fetch_catalog_window(start_page=1, max_pages=max_pages)
+        return dramas
 
     def search_drama(self, title: str, max_pages: int = 2) -> Optional[SourceDrama]:
         """按标准剧名调用 GET /api/search?q=<关键词>&page=<页码> 反查源站。"""

@@ -1110,6 +1110,161 @@ class DramaSyncE2ETests(unittest.TestCase):
             self.assertIn("STATE=completed", proc.stdout)
             self.assertIn("midnight log line", proc.stdout)
 
+    def test_long_tail_pending_resume_and_tier3_deep_pagination(self) -> None:
+        secret = "long_tail_test_secret"
+        state = MockBackendState(secret)
+        # 仅保留目标盘已有的 1 部第 1 页老连载剧（模拟跌出第 1 页），验证 search 兜底 + 断点续传 + 深翻页
+        state.files = {
+            "/Teldrive[短剧]/老连载掉出首页 [连载中]": {
+                "第001集.mp4": b"A" * 512,
+            },
+            "/Teldrive[短剧]/已收录第1页剧 [已完结]": {
+                "第001集.mp4": b"B" * 512,
+            },
+        }
+        server = start_mock_server(state)
+        base_url = f"http://127.0.0.1:{server.server_port}"
+
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                env_file = root / ".env"
+                env_file.write_text(
+                    "\n".join(
+                        [
+                            f"OPENLIST_BASE_URL={base_url}",
+                            "OPENLIST_TOKEN=mock_jwt_token",
+                            "OPENLIST_TARGET_DIR=/Teldrive[短剧]",
+                            "OPENLIST_LEGACY_DIR=/Person/duanju",
+                            f"SOURCE_API_BASE={base_url}",
+                            f"SOURCE_APP_SECRET={secret}",
+                            "SOURCE_CATALOG_MAX_PAGES=1",
+                            "DAILY_MAX_GB=1",
+                            "DAILY_MAX_FILES=3",
+                            "DAILY_NEW_DRAMAS_MAX=10",
+                            "UPLOAD_DELAY_MIN=0",
+                            "UPLOAD_DELAY_MAX=0",
+                            "DOWNLOAD_DELAY_MIN=0",
+                            "DOWNLOAD_DELAY_MAX=0",
+                            "MAIL_ENABLED=false",
+                            "GIT_AUTO_PUSH=false",
+                            f"STATE_DIR={root / 'state'}",
+                            f"CACHE_DIR={root / 'tmp_downloads'}",
+                            f"LOG_DIR={root / 'logs'}",
+                            f"RUN_DIR={root / 'run'}",
+                            f"HISTORY_DIR={root / 'history'}",
+                        ]
+                    ),
+                    encoding="utf-8",
+                )
+                with mock.patch.dict(os.environ, {}, clear=True):
+                    cfg = load_config(project_root=root, env_file=env_file)
+                cfg.ensure_local_dirs()
+                logger = setup_logger(cfg.log_dir, "2026-12-07", secrets=cfg.secret_values())
+                openlist = OpenListClient(cfg, logger)
+                source = SourceApiClient(cfg, logger)
+
+                from drama_sync.source_api import SourceDrama, SourceEpisode
+
+                # 构造：第1页只有已收录剧；第2页有一部3集已完结新剧（半部受限额打断）
+                p1 = [
+                    SourceDrama(
+                        drama_id="201",
+                        raw_title="已收录第1页剧",
+                        canonical_title="已收录第1页剧",
+                        match_key=drama_match_key("已收录第1页剧"),
+                        is_ended=True,
+                        total_episodes=1,
+                    )
+                ]
+                p2 = [
+                    SourceDrama(
+                        drama_id="202",
+                        raw_title="深翻页新剧C",
+                        canonical_title="深翻页新剧C",
+                        match_key=drama_match_key("深翻页新剧C"),
+                        is_ended=True,
+                        total_episodes=3,
+                    )
+                ]
+                ongoing_tail = SourceDrama(
+                    drama_id="203",
+                    raw_title="老连载掉出首页",
+                    canonical_title="老连载掉出首页",
+                    match_key=drama_match_key("老连载掉出首页"),
+                    is_ended=False,
+                    total_episodes=2,
+                    episodes=[
+                        SourceEpisode(episode_num=1, video_url=f"{base_url}/proxy/video/203/1.mp4"),
+                        SourceEpisode(episode_num=2, video_url=f"{base_url}/proxy/video/203/2.mp4"),
+                    ],
+                )
+                deep_new_c = SourceDrama(
+                    drama_id="202",
+                    raw_title="深翻页新剧C",
+                    canonical_title="深翻页新剧C",
+                    match_key=drama_match_key("深翻页新剧C"),
+                    is_ended=True,
+                    total_episodes=3,
+                    episodes=[
+                        SourceEpisode(episode_num=1, video_url=f"{base_url}/proxy/video/202/1.mp4"),
+                        SourceEpisode(episode_num=2, video_url=f"{base_url}/proxy/video/202/2.mp4"),
+                        SourceEpisode(episode_num=3, video_url=f"{base_url}/proxy/video/202/3.mp4"),
+                    ],
+                )
+
+                def fake_window(start_page: int = 1, max_pages: Optional[int] = None):
+                    if start_page == 1:
+                        return p1, False, 1
+                    if start_page == 2:
+                        return p2, True, 2
+                    return [], True, start_page
+
+                def fake_detail(drama: SourceDrama) -> SourceDrama:
+                    if drama.drama_id == "202":
+                        return deep_new_c
+                    if drama.drama_id == "203":
+                        return ongoing_tail
+                    return drama
+
+                source.profile["catalog_path"] = "/api/videos"
+                source.profile["detail_path"] = "/api/videos/{id}"
+
+                with (
+                    mock.patch.object(source, "fetch_catalog_window", side_effect=fake_window),
+                    mock.patch.object(source, "search_drama", return_value=ongoing_tail),
+                    mock.patch.object(source, "fetch_drama_detail", side_effect=fake_detail),
+                ):
+                    # 第1天配额3集：Tier1 追更老连载第2集(1集) + Tier3 深翻第2页下载深翻页新剧C第1~2集(2集) 后触顶
+                    quota_day1 = QuotaLedger(cfg, date_key="2026-12-07")
+                    res1 = SyncEngine(cfg, openlist, source, quota_day1, logger).execute(dry_run=False)
+                    self.assertEqual(res1.status, "quota_reached")
+                    self.assertEqual(res1.updated_dramas["老连载掉出首页"]["new_episodes"], [2])
+                    self.assertEqual(res1.new_dramas["深翻页新剧C"]["episodes"], [1, 2])
+
+                    # 验证深翻页新剧C已记入 pending_dramas
+                    sync_state = json.loads(cfg.sync_state_path.read_text(encoding="utf-8"))
+                    self.assertIn(drama_match_key("深翻页新剧C"), sync_state["pending_dramas"])
+
+                    # 第2天：即使 深翻页新剧C 不在第1页目录中，Tier1 也应通过 pending_dramas 自动续传第3集并清理记录
+                    def fake_search(title: str) -> Optional[SourceDrama]:
+                        if "深翻页新剧C" in title:
+                            return deep_new_c
+                        if "老连载掉出首页" in title:
+                            return ongoing_tail
+                        return None
+
+                    with mock.patch.object(source, "search_drama", side_effect=fake_search):
+                        quota_day2 = QuotaLedger(cfg, date_key="2026-12-08")
+                        res2 = SyncEngine(cfg, openlist, source, quota_day2, logger).execute(dry_run=False)
+                    self.assertEqual(res2.status, "completed")
+                    self.assertEqual(res2.updated_dramas["深翻页新剧C"]["new_episodes"], [3])
+                    sync_state_after = json.loads(cfg.sync_state_path.read_text(encoding="utf-8"))
+                    self.assertNotIn(drama_match_key("深翻页新剧C"), sync_state_after["pending_dramas"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
